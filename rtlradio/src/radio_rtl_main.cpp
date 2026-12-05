@@ -280,6 +280,26 @@ std::vector<uint8_t> rate_radiotap(uint8_t rate500) {
   return rt;
 }
 
+std::vector<uint8_t> decline_addba_response(const block_ack::Request &req,
+                                            const Mac &own,
+                                            const Mac &bssid) {
+  std::vector<uint8_t> msg = rate_radiotap(24);
+  const size_t hdr = msg.size();
+  msg.resize(hdr + 24, 0);
+  msg[hdr] = 0xD0;
+  std::memcpy(&msg[hdr + 4], req.peer.data(), 6);
+  std::memcpy(&msg[hdr + 10], own.data(), 6);
+  std::memcpy(&msg[hdr + 16], bssid.data(), 6);
+  const uint16_t params = static_cast<uint16_t>((1u << 1) | ((req.tid & 0x0Fu) << 2));
+  const uint8_t body[] = {
+      3, 1, req.dialog_token,
+      37, 0, /* status 37: request declined */
+      static_cast<uint8_t>(params), static_cast<uint8_t>(params >> 8),
+      0, 0};
+  msg.insert(msg.end(), std::begin(body), std::end(body));
+  return msg;
+}
+
 /* ---- The relay ---- */
 
 struct ClientMsg {
@@ -435,12 +455,24 @@ public:
       bool did = drain_inbox();
       did |= drain_rx();
       did |= schedule() > 0;
-      if (on_awdl_air()) did |= send_pending();
+      if (on_awdl_air()) {
+        did |= send_pending_ctrl();
+        did |= send_pending_mcast();
+        did |= send_pending_retries();
+        did |= send_pending_data();
+      } else {
+        prune_stale_ctrl();
+      }
       if (_sta) did |= station_tick() > 0;
       if (_rx_reorder.active()) _rx_reorder.expire(_pipe);
       _pipe.flush_send();
+      const bool awdl_waiting = !_pending_data.empty() || !_pending_mcast.empty() ||
+                                !_handshake_retries.empty() || _ps_asked ||
+                                (_last_awdl_data_us && now_us() - _last_awdl_data_us < 80000);
       if (did) {
         idle = 0;
+        SwitchToThread();
+      } else if (awdl_waiting) {
         SwitchToThread();
       } else if (g_panel_open.load(std::memory_order_relaxed)) {
         Sleep(1);
@@ -464,6 +496,10 @@ public:
         _rx, _rx_awdl, _rx_to_us, _rx_to_us ? _rx_to_us_retry * 100 / _rx_to_us : 0ull,
         s.tx_packets, s.tx_ok, s.tx_failed, _tx_refused, _hw.current_channel(),
         _hw.current_width_mhz(), _moves);
+    say("awdl: group_rx=%llu tx_unicast=%llu tx_mcast=%llu stale=%llu win_hold=%llu "
+        "mcast_hold=%llu hs_retry=%llu addba_declined=%llu",
+        _rx_group_data, _tx_unicast, _tx_mcast, _tx_stale, _window_holds, _mcast_holds,
+        _tx_handshake_retry, _addba_declined);
     if (_sta) {
       const RtlStation::Stats &st = _sta_dev->stats();
       say("wifi: %s, %llu packets in, %llu out; frames %llu sent, %llu acked, %llu failed; "
@@ -556,6 +592,14 @@ private:
       uint8_t seq[16];
       if (awdl::peer_sequence(f, len, seq) && std::memcmp(seq, _peer_seq, 16) != 0) {
         std::memcpy(_peer_seq, seq, 16);
+        if (_peer_seq_logged < 20) {
+          ++_peer_seq_logged;
+          std::string sstr;
+          for (unsigned n = 0; n < 16; ++n) {
+            sstr += (n ? " " : "") + std::to_string(unsigned(seq[n]));
+          }
+          say("peer sequence %s", sstr.c_str());
+        }
         const unsigned ch = awdl::peer_channel(seq);
         if (ch && ch != _peer5g) {
           _peer5g = ch;
@@ -565,6 +609,21 @@ private:
       char country[3];
       if (awdl::peer_country(f, len, country) && _peer_country.note(country))
         say("event: peer-country %s", _peer_country.confirmed);
+      if (item.channel == channel) {
+        const auto now = Clock::now();
+        _master_sync.parse_tlv4(f, len, now);
+        Mac src{};
+        std::memcpy(src.data(), f + 10, 6);
+        if (_peer_windows.size() < 32 || _peer_windows.count(src)) {
+          auto &sched = _peer_windows[src];
+          sched.note_frame(f, len, now);
+          if (sched.sampled == Clock::time_point{}) sched.inherit_sync(_master_sync);
+        }
+      }
+    }
+
+    if (is_data(fc_of(f)) && (f[4] & 1) && std::memcmp(f + 16, kAwdlBssid, 6) == 0) {
+      ++_rx_group_data;
     }
 
     const bool to_us = _own_set && std::memcmp(f + 4, _own.data(), 6) == 0;
@@ -572,6 +631,16 @@ private:
       ++_rx_to_us;
       if (f[1] & 0x08) ++_rx_to_us_retry;
       _last_awdl_data_us = now_us();
+      if (std::memcmp(f + 16, kAwdlBssid, 6) == 0) {
+        const bool pm = (f[1] & 0x10) != 0;
+        Mac src{};
+        std::memcpy(src.data(), f + 10, 6);
+        if (auto it = _peer_windows.find(src); it != _peer_windows.end()) {
+          it->second.note_data_rx(Clock::now(), pm);
+        }
+        _tcp_acks.note_peer_rx(f, len);
+        _handshake_retries.erase(src);
+      }
     }
 
     /* Block Ack action frames from an AWDL peer: the card keeps the session,
@@ -644,12 +713,30 @@ private:
   bool drain_inbox() {
     bool did = false;
     std::deque<ClientMsg> local;
+    uint64_t gen = 0;
     {
       std::lock_guard<std::mutex> lock(_mutex);
+      gen = _client_gen;
       while (!_inbox.empty()) {
         local.push_back(std::move(_inbox.front()));
         _inbox.pop_front();
       }
+    }
+    if (_seen_client_gen != gen) {
+      _seen_client_gen = gen;
+      _pending_ctrl.clear();
+      _pending_mcast.clear();
+      _pending_data.clear();
+      _handshake_retries.clear();
+      _peer_windows.clear();
+      _master_sync = {};
+      _tcp_acks.clear();
+      _hold_since = {};
+      _hold_off_until = {};
+      _mcast_hold_since = {};
+      _mcast_hold_off_until = {};
+      _outgoing.close();
+      _hw.set_tx_ampdu(false);
     }
     while (!local.empty()) {
       ClientMsg message = std::move(local.front());
@@ -658,18 +745,60 @@ private:
       did = true;
     }
     std::vector<uint8_t> shm_payload;
-    while (_pending.size() < 4096 && _pipe.pop_shm_tx(shm_payload)) {
-      _pending.push_back(ClientMsg{RADIO_LINK_TX, std::move(shm_payload), Clock::now()});
+    while (_pending_data.size() < 4096 && _pipe.pop_shm_tx(shm_payload)) {
+      enqueue_tx(ClientMsg{RADIO_LINK_TX, std::move(shm_payload), Clock::now()});
       shm_payload.clear();
       did = true;
     }
     return did;
   }
 
-  void handle(const ClientMsg &message) {
+  void enqueue_tx(ClientMsg &&message) {
+    const auto &payload = message.payload;
+    if (payload.size() < 4) return;
+    const size_t rt = payload[2] | static_cast<size_t>(payload[3]) << 8;
+    if (rt >= payload.size() || payload.size() - rt < 10) return;
+    const uint8_t *f = payload.data() + rt;
+    const size_t len = payload.size() - rt;
+
+    if (is_awdl(f, len)) {
+      unsigned counter = 0, period = 0;
+      if (frame_sync(f, len, counter, period)) {
+        const uint64_t at = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(message.at.time_since_epoch()).count());
+        _aw.note(at, counter, period);
+      }
+    }
+
+    if (len >= 24 && is_data(fc_of(f))) {
+      if (!(f[4] & 1)) {
+        _last_awdl_data_us = now_us();
+        if (_pending_data.size() >= 4096) {
+          _pending_data.pop_front();
+          ++_tx_stale;
+        }
+        _pending_data.push_back(std::move(message));
+      } else {
+        if (_pending_mcast.size() >= 128) {
+          _pending_mcast.pop_front();
+          ++_tx_stale;
+        }
+        _pending_mcast.push_back(std::move(message));
+      }
+      return;
+    }
+
+    if (_pending_ctrl.size() >= 256) {
+      _pending_ctrl.pop_front();
+      ++_tx_stale;
+    }
+    _pending_ctrl.push_back(std::move(message));
+  }
+
+  void handle(ClientMsg &message) {
     const bool six = message.payload.size() == 6;
     if (message.type == RADIO_LINK_TX) {
-      _pending.push_back(message);
+      enqueue_tx(std::move(message));
       return;
     }
     if (message.type == kStaEthernet) {
@@ -700,21 +829,198 @@ private:
       say("channel %u -> %u", channel, message.payload[0]);
       channel = message.payload[0];
       _identity_valid = false;
+      _handshake_retries.clear();
+      _peer_windows.clear();
+      _tcp_acks.clear();
+      _hold_since = {};
+      _hold_off_until = {};
+      _mcast_hold_since = {};
+      _mcast_hold_off_until = {};
     }
   }
 
-  bool send_pending() {
+  static bool extract_client_frame(const ClientMsg &m, const uint8_t *&f, size_t &len, size_t &rt) {
+    if (m.payload.size() < 4) return false;
+    rt = m.payload[2] | static_cast<size_t>(m.payload[3]) << 8;
+    if (rt >= m.payload.size() || m.payload.size() - rt < 10) return false;
+    f = m.payload.data() + rt;
+    len = m.payload.size() - rt;
+    return true;
+  }
+
+  bool peer_window_open(const Mac &dst, Clock::time_point now) const {
+    const auto it = _peer_windows.find(dst);
+    if (it == _peer_windows.end()) return true;
+    awdl::PeerTxWindow w = it->second;
+    if (w.sampled == Clock::time_point{}) w.inherit_sync(_master_sync);
+    if (!w.valid(now) || !w.has_channel(channel)) return true;
+    return w.can_send(now, channel, /*respect_doze=*/true);
+  }
+
+  bool can_send_unicast_data(const ClientMsg &message, Clock::time_point now) {
+    const uint8_t *f = nullptr;
+    size_t len = 0, rt = 0;
+    if (!extract_client_frame(message, f, len, rt) || len < 24 ||
+        std::memcmp(f + 16, kAwdlBssid, 6) != 0)
+      return true;
+    Mac dst{};
+    std::memcpy(dst.data(), f + 4, 6);
+    if (peer_window_open(dst, now)) {
+      _hold_since = {};
+      return true;
+    }
+    if (now < _hold_off_until) return true;
+    if (_hold_since == Clock::time_point{}) {
+      _hold_since = now;
+      ++_window_holds;
+      return false;
+    }
+    if (now - _hold_since >= std::chrono::milliseconds(620)) {
+      _hold_since = {};
+      _hold_off_until = now + std::chrono::milliseconds(30);
+      return true;
+    }
+    ++_window_holds;
+    return false;
+  }
+
+  bool can_send_mcast_data(Clock::time_point now) {
+    bool any_known = false;
+    for (const auto &kv : _peer_windows) {
+      awdl::PeerTxWindow w = kv.second;
+      if (w.sampled == Clock::time_point{}) w.inherit_sync(_master_sync);
+      if (!w.valid(now) || !w.has_channel(channel)) continue;
+      any_known = true;
+      if (w.can_send(now, channel, /*respect_doze=*/true)) {
+        _mcast_hold_since = {};
+        return true;
+      }
+    }
+    if (!any_known) {
+      _mcast_hold_since = {};
+      return true;
+    }
+    if (now < _mcast_hold_off_until) return true;
+    if (_mcast_hold_since == Clock::time_point{}) {
+      _mcast_hold_since = now;
+      ++_mcast_holds;
+      return false;
+    }
+    if (now - _mcast_hold_since >= std::chrono::milliseconds(620)) {
+      _mcast_hold_since = {};
+      _mcast_hold_off_until = now + std::chrono::milliseconds(30);
+      return true;
+    }
+    ++_mcast_holds;
+    return false;
+  }
+
+  void prune_stale_ctrl() {
+    const auto now = Clock::now();
+    while (!_pending_ctrl.empty() && now - _pending_ctrl.front().at > std::chrono::milliseconds(60)) {
+      _pending_ctrl.pop_front();
+      ++_tx_stale;
+    }
+  }
+
+  bool send_pending_ctrl() {
     unsigned burst = 0;
-    while (!_pending.empty()) {
-      ClientMsg &message = _pending.front();
-      const auto age = Clock::now() - message.at;
-      if (age > std::chrono::milliseconds(250)) {
-        _pending.pop_front();
+    const auto now = Clock::now();
+    while (!_pending_ctrl.empty()) {
+      ClientMsg &message = _pending_ctrl.front();
+      if (now - message.at > std::chrono::milliseconds(60)) {
+        _pending_ctrl.pop_front();
         ++_tx_stale;
         continue;
       }
       if (!send_client_frame(message)) break;
-      _pending.pop_front();
+      _pending_ctrl.pop_front();
+      if (++burst >= 32) break;
+    }
+    return burst > 0;
+  }
+
+  bool send_pending_mcast() {
+    unsigned burst = 0;
+    const auto now = Clock::now();
+    while (!_pending_mcast.empty()) {
+      ClientMsg &message = _pending_mcast.front();
+      if (now - message.at > std::chrono::milliseconds(1200)) {
+        _pending_mcast.pop_front();
+        ++_tx_stale;
+        continue;
+      }
+      if (!can_send_mcast_data(now)) break;
+      if (!send_client_frame(message)) break;
+      _pending_mcast.pop_front();
+      ++_tx_mcast;
+      if (++burst >= 16) break;
+    }
+    return burst > 0;
+  }
+
+  bool send_pending_retries() {
+    if (_handshake_retries.empty()) return false;
+    bool did = false;
+    const auto now = Clock::now();
+    for (auto it = _handshake_retries.begin(); it != _handshake_retries.end();) {
+      if (now >= it->second.expires || it->second.remaining == 0) {
+        it = _handshake_retries.erase(it);
+        continue;
+      }
+      if (now >= it->second.retry_after && peer_window_open(it->first, now)) {
+        auto &r = it->second;
+        if (r.rt + 1 < r.payload.size()) r.payload[r.rt + 1] |= 0x08;
+        if (send_radiotap(r.payload.data(), r.payload.size())) {
+          ++_tx_handshake_retry;
+          _last_awdl_data_us = now_us();
+          did = true;
+          if (--r.remaining == 0) {
+            it = _handshake_retries.erase(it);
+            continue;
+          }
+          r.retry_after = now + std::chrono::milliseconds(50);
+        }
+      }
+      ++it;
+    }
+    return did;
+  }
+
+  bool send_pending_data() {
+    unsigned burst = 0;
+    const auto now = Clock::now();
+    while (!_pending_data.empty()) {
+      ClientMsg &message = _pending_data.front();
+      if (now - message.at > std::chrono::milliseconds(4000)) {
+        _pending_data.pop_front();
+        ++_tx_stale;
+        continue;
+      }
+      const uint8_t *f = nullptr;
+      size_t len = 0, rt = 0;
+      if (extract_client_frame(message, f, len, rt) && _tcp_acks.is_outbound_acked(f, len)) {
+        _pending_data.pop_front();
+        continue;
+      }
+      if (!can_send_unicast_data(message, now)) break;
+      if (!send_client_frame(message)) break;
+      ++_tx_unicast;
+      _last_awdl_data_us = now_us();
+      if (f != nullptr) {
+        awdl::TcpSegment tcp;
+        if (awdl::parse_awdl_tcp(f, len, tcp)) {
+          _tcp_acks.note_local_tx(tcp);
+          if ((tcp.flags & 0x02u) != 0 && len >= 24 && std::memcmp(f + 16, kAwdlBssid, 6) == 0) {
+            Mac dst{};
+            std::memcpy(dst.data(), f + 4, 6);
+            _handshake_retries[dst] = HandshakeRetry{
+                message.payload, rt, now + std::chrono::milliseconds(1200),
+                now + std::chrono::milliseconds(35), 2};
+          }
+        }
+      }
+      _pending_data.pop_front();
       if (++burst >= 64) break;
     }
     return burst > 0;
@@ -729,12 +1035,6 @@ private:
     const size_t len = payload.size() - rt;
 
     if (is_awdl(f, len)) {
-      unsigned counter = 0, period = 0;
-      if (frame_sync(f, len, counter, period)) {
-        const uint64_t at = static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::microseconds>(message.at.time_since_epoch()).count());
-        _aw.note(at, counter, period);
-      }
       if (_timeshare && station_on_air()) {
         _rewritten.assign(f, f + len);
         if (awdl_plan::rewrite_frame(_rewritten.data(), len, _away, _sta_dev->channel())) {
@@ -788,16 +1088,22 @@ private:
     const Mac bssid = _bssid_set ? _bssid : Mac{kAwdlBssid[0], kAwdlBssid[1], kAwdlBssid[2],
                                                 kAwdlBssid[3], kAwdlBssid[4], kAwdlBssid[5]};
     if (const auto request = block_ack::parse_request(frame, _own)) {
-      if (!_opt.block_ack) return;
       const uint16_t window = block_ack::granted_frames(*request);
-      if (!_hw.accept_block_ack(request->peer, request->tid, request->start_sequence, window))
+      if (!_opt.block_ack || !_hw.accept_block_ack(request->peer, request->tid, request->start_sequence, window)) {
+        const auto decline = decline_addba_response(*request, _own, bssid);
+        send_radiotap(decline.data(), decline.size());
+        if (++_addba_declined <= 5) {
+          say("A-MPDU from %s declined (TID %u)", mac_str(request->peer.data()).c_str(), request->tid);
+        }
         return;
+      }
       const auto response = block_ack::response(*request, _own, bssid);
       send_radiotap(response.data(), response.size());
       _rx_reorder.start(request->peer, request->tid, request->start_sequence, _pipe);
       say("A-MPDU from %s accepted: TID %u, window %u", mac_str(request->peer.data()).c_str(),
           request->tid, window);
     } else if (const auto answer = block_ack::parse_response(frame, _own)) {
+      if (!_opt.aggregate) return;
       if (const auto frames = _outgoing.answered(*answer)) {
         _hw.set_tx_ampdu(true);
         say("A-MPDU to %s agreed: window %u", mac_str(answer->peer.data()).c_str(), *frames);
@@ -887,7 +1193,8 @@ private:
         _timeshare = true;
         const uint64_t t = now_us();
         plan(t, s);
-        const uint64_t lookahead_us = _hw.is_8852b() ? 12000 : 2000;
+        const bool on_router = (_hw.current_channel() == s);
+        const uint64_t lookahead_us = _hw.is_8852b() ? (on_router ? 24000 : 16000) : 2000;
         if (_away[_aw.entry(t + lookahead_us)]) {
           want = s;
           want_width = _sta_dev->width();
@@ -971,9 +1278,9 @@ private:
       if (_sta_dev->associated() && running && want != channel) _sta_dev->send_null(false);
       _hw.tx_kick();
     } else {
+      update_identity();
       _hw.set_tx_kick_deferred(false);
       _hw.tx_kick();
-      update_identity();
     }
     return 1;
   }
@@ -1112,8 +1419,10 @@ private:
   std::mutex _mutex;
   std::deque<ClientMsg> _inbox;
   std::deque<RxItem> _rx_queue;
-  std::deque<ClientMsg> _pending;
-  uint64_t _client_gen = 0;
+  std::deque<ClientMsg> _pending_ctrl;
+  std::deque<ClientMsg> _pending_mcast;
+  std::deque<ClientMsg> _pending_data;
+  uint64_t _client_gen = 0, _seen_client_gen = 0;
   uint64_t _inbox_dropped = 0, _rx_dropped = 0;
 
   Mac _own{}, _bssid{};
@@ -1123,12 +1432,25 @@ private:
 
   AwClock _aw;
   uint8_t _peer_seq[16] = {};
+  unsigned _peer_seq_logged = 0;
   unsigned _peer5g = 0;
   awdl::PeerCountry _peer_country;
   awdl_plan::InfraMeter _meter;
   uint8_t _away[16] = {};
   bool _timeshare = false, _ps_asked = false;
   Clock::time_point _ps_at{}, _running_since{};
+
+  awdl::SyncAnchor _master_sync{};
+  std::map<Mac, awdl::PeerTxWindow> _peer_windows;
+  awdl::TcpAckTracker _tcp_acks;
+  Clock::time_point _hold_since{}, _hold_off_until{}, _mcast_hold_since{}, _mcast_hold_off_until{};
+  struct HandshakeRetry {
+    std::vector<uint8_t> payload;
+    size_t rt = 0;
+    Clock::time_point expires{}, retry_after{};
+    unsigned remaining = 0;
+  };
+  std::map<Mac, HandshakeRetry> _handshake_retries;
 
   Mac _sta_bssid{};
   std::unique_ptr<RtlStation> _sta_dev;
@@ -1144,8 +1466,10 @@ private:
   SessionReorder _rx_reorder;
 
   uint64_t _last_awdl_data_us = 0;
-  uint64_t _rx = 0, _rx_awdl = 0, _rx_to_us = 0, _rx_to_us_retry = 0;
+  uint64_t _rx = 0, _rx_awdl = 0, _rx_group_data = 0, _rx_to_us = 0, _rx_to_us_retry = 0;
   uint64_t _tx = 0, _tx_refused = 0, _tx_stale = 0;
+  uint64_t _tx_unicast = 0, _tx_mcast = 0, _window_holds = 0, _mcast_holds = 0;
+  uint64_t _tx_handshake_retry = 0, _addba_declined = 0;
   uint64_t _moves = 0, _move_us = 0, _last_move_us = 0;
   Clock::time_point _last_move_at{};
   unsigned _move_fail_logged = 0;
@@ -1269,6 +1593,9 @@ int main(int argc, char **argv) {
       say("station: 8852BE dual-channel concurrent uses 20 MHz for fast RF retune (ch %u <-> ch %u)",
           sta_cfg.channel, run_opt.channel);
     }
+  }
+  if (hw->is_8852b() || sta_requested) {
+    run_opt.aggregate = false;
   }
   if (!hw->set_channel(run_opt.channel, run_opt.width)) {
     say("bring-up failed: cannot set channel %u at %u MHz", run_opt.channel, run_opt.width);
