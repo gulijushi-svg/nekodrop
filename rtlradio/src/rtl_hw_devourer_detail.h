@@ -134,28 +134,29 @@ struct NormalizedTxRate {
     uint8_t he_gi_ltf = 2; // 2=2xLTF+1.6us, 3=2xLTF+0.8us
 };
 
-inline uint8_t map_legacy_rate_500kbps(uint8_t mcs_or_rate, bool is_5g) {
-    // OFDM indices 0..7
-    static constexpr std::array<uint8_t, 8> kOfdmTable = {12, 18, 24, 36, 48, 72, 96, 108};
-    if (mcs_or_rate < kOfdmTable.size()) {
-        return kOfdmTable[mcs_or_rate];
-    }
-    // Direct 500 kbps units
-    switch (mcs_or_rate) {
+inline uint8_t map_legacy_rate_500kbps(uint8_t mbps, bool is_5g) {
+    switch (mbps) {
+    case 0:
+        return 12; // default 6 Mbps OFDM
+    case 6:
+    case 9:
     case 12:
     case 18:
     case 24:
     case 36:
     case 48:
-    case 72:
-    case 96:
-    case 108:
-        return mcs_or_rate;
+    case 54:
+        return static_cast<uint8_t>(mbps * 2);
+    case 1:
+        return is_5g ? uint8_t{12} : uint8_t{2};
+    case 2:
+        return is_5g ? uint8_t{12} : uint8_t{4};
+    case 5:
+        return is_5g ? uint8_t{12} : uint8_t{11};
     case 11:
-    case 22:
-        return is_5g ? 12 : mcs_or_rate;
+        return is_5g ? uint8_t{12} : uint8_t{22};
     default:
-        return 12;
+        return 12; // 6 Mbps OFDM fallback
     }
 }
 
@@ -165,7 +166,7 @@ inline NormalizedTxRate normalize_tx_rate(const RtlTxRate &rate,
                                           bool is_8852b) {
     NormalizedTxRate out{};
     const bool is_5g = cur_channel > 14;
-    const uint8_t max_nss = is_8852b ? 1 : 2;
+    constexpr uint8_t max_nss = 2; // Both 8852B and 8852C are 2T2R
     const uint8_t max_hw_bw = is_8852b ? 80 : 160;
     const uint8_t cur_bw = cur_width_mhz ? cur_width_mhz : 20;
     const uint8_t bw_cap = std::min(cur_bw, max_hw_bw);
@@ -203,7 +204,7 @@ inline NormalizedTxRate normalize_tx_rate(const RtlTxRate &rate,
 
     if (rate.is_ht) {
         out.mod = Modulation::Ht;
-        out.mcs = std::min<uint8_t>(rate.mcs, is_8852b ? 7 : 15);
+        out.mcs = std::min<uint8_t>(rate.mcs, uint8_t{15});
         out.nss = static_cast<uint8_t>((out.mcs / 8) + 1);
         // Avoid sending 40 MHz HT on an 80 MHz channel (known Kestrel ACK quirk).
         out.bw_mhz = (eff_bw >= 40 && cur_bw == 40) ? 40 : 20;
