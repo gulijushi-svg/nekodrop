@@ -3047,7 +3047,7 @@ public sealed class Supervisor : IDisposable
                     // RTL8922AE also needs its orderly HAXI/DMA and firmware power-down
                     // before handing the card back to the Windows driver.
                     if (ReferenceEquals(p, _radio) &&
-                        _profile.Backend is RadioBackendKind.MtkRadio or RadioBackendKind.Iwx or RadioBackendKind.Rtw89)
+                        _profile.Backend is RadioBackendKind.MtkRadio or RadioBackendKind.Iwx or RadioBackendKind.Rtw89 or RadioBackendKind.Devourer)
                     {
                         try
                         {
@@ -3059,22 +3059,12 @@ public sealed class Supervisor : IDisposable
                         if (p.WaitForExit(6000))
                         {
                             if (ReferenceEquals(p, _radio) &&
-                                _profile.Backend is RadioBackendKind.Iwx or RadioBackendKind.Rtw89)
+                                _profile.Backend is RadioBackendKind.Iwx or RadioBackendKind.Rtw89 or RadioBackendKind.Devourer)
                                 clean &= p.ExitCode == 0;
                             continue;
                         }
                         clean = false;
                         Say($"WARNING: {_profile.Backend} radio did not exit within 6 s after quit; forcing termination");
-                    }
-                    // winawdl_radio exits on its own once _awdld drops the pipe client:
-                    // give it a moment to finish StopRxLoop() and HAXI DMA quiesce.
-                    if (ReferenceEquals(p, _radio) && _profile.Backend == RadioBackendKind.Devourer)
-                    {
-                        if (p.WaitForExit(3000))
-                        {
-                            clean &= p.ExitCode == 0;
-                            continue;
-                        }
                     }
                     p.Kill();
                     p.WaitForExit(5000);

@@ -840,17 +840,28 @@ private:
   }
 
   bool station_on_air() const { return _sta && _sta_dev && _sta_dev->joined(); }
+  bool dual_channel_fast_retune() const {
+    return _hw.is_8852b() && station_on_air() && _sta_dev->channel() != channel;
+  }
 
   /* ---- The channel scheduler: AWDL and the 5 GHz station time-share ---- */
 
   unsigned schedule() {
     if (_scan.active) return scan_step();
+    if (_last_move_us > 50000) {
+      const uint64_t hold_us = (std::min)(_last_move_us * 2, uint64_t{350000});
+      if (Clock::now() - _last_move_at < std::chrono::microseconds(hold_us)) {
+        if (_sta_dev) _sta_dev->on_channel(station_on_air() && _hw.current_channel() == _sta_dev->channel());
+        update_identity();
+        return 0;
+      }
+    }
     uint8_t want = channel, want_width = width;
     _timeshare = false;
     if (station_only()) {
       if (_sta_dev && station_on_air()) {
         want = _sta_dev->channel();
-        want_width = _sta_dev->width();
+        want_width = dual_channel_fast_retune() ? 20 : _sta_dev->width();
       }
       if (want > 14 && want >= 165) want_width = 20;
       return move_to(want, want_width);
@@ -876,12 +887,14 @@ private:
         _timeshare = true;
         const uint64_t t = now_us();
         plan(t, s);
-        if (_away[_aw.entry(t + 2000)]) {
+        const uint64_t lookahead_us = _hw.is_8852b() ? 12000 : 2000;
+        if (_away[_aw.entry(t + lookahead_us)]) {
           want = s;
           want_width = _sta_dev->width();
         }
       }
     }
+    if (dual_channel_fast_retune()) want_width = 20;
     if (want > 14 && want >= 165) want_width = 20;
     return move_to(want, want > 14 ? want_width : 20);
   }
@@ -939,9 +952,13 @@ private:
     if (_sta_dev) _sta_dev->on_channel(false);
     const auto t0 = Clock::now();
     const bool ok = _hw.set_channel(want, want_width);
+    const auto move_end = Clock::now();
+    const uint64_t move_us = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(move_end - t0).count());
     _moves++;
-    _move_us += static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - t0).count());
+    _move_us += move_us;
+    _last_move_us = move_us;
+    _last_move_at = move_end;
     _move_failed = !ok;
     if (!ok && _move_fail_logged++ < 5) say("channel move to %u failed", want);
 
@@ -1129,7 +1146,8 @@ private:
   uint64_t _last_awdl_data_us = 0;
   uint64_t _rx = 0, _rx_awdl = 0, _rx_to_us = 0, _rx_to_us_retry = 0;
   uint64_t _tx = 0, _tx_refused = 0, _tx_stale = 0;
-  uint64_t _moves = 0, _move_us = 0;
+  uint64_t _moves = 0, _move_us = 0, _last_move_us = 0;
+  Clock::time_point _last_move_at{};
   unsigned _move_fail_logged = 0;
   bool _move_failed = false;
 
@@ -1233,8 +1251,27 @@ int main(int argc, char **argv) {
     timeEndPeriod(1);
     return 1;
   }
-  if (!hw->set_channel(options->channel, options->width)) {
-    say("bring-up failed: cannot set channel %u at %u MHz", options->channel, options->width);
+  Options run_opt = *options;
+  StaConfig sta_cfg{};
+  std::string sta_err;
+  bool sta_requested = false;
+  bool sta_loaded = false;
+  if (!run_opt.sta_config.empty() && !run_opt.test_rx && !run_opt.test_tx &&
+      !run_opt.test_switch && !run_opt.test_sta) {
+    sta_requested = true;
+    sta_loaded = sta_cfg.load(run_opt.sta_config, sta_err);
+    /* The file holds the Wi-Fi password: gone once read. */
+    DeleteFileA(run_opt.sta_config.c_str());
+    if (sta_loaded && hw->is_8852b() && !run_opt.station_24ghz &&
+        sta_cfg.channel > 14 && sta_cfg.channel != run_opt.channel) {
+      run_opt.width = 20;
+      sta_cfg.max_width = 20;
+      say("station: 8852BE dual-channel concurrent uses 20 MHz for fast RF retune (ch %u <-> ch %u)",
+          sta_cfg.channel, run_opt.channel);
+    }
+  }
+  if (!hw->set_channel(run_opt.channel, run_opt.width)) {
+    say("bring-up failed: cannot set channel %u at %u MHz", run_opt.channel, run_opt.width);
     hw->close();
     timeEndPeriod(1);
     return 1;
@@ -1242,13 +1279,13 @@ int main(int argc, char **argv) {
   say("RTL %s, MAC %s", hw->is_8852b() ? "8852BE" : "8852CE", mac_str(hw->hw_mac().data()).c_str());
 
   int rc = 0;
-  if (options->test_rx) {
-    rc = test_rx(*hw, options->test_rx);
-  } else if (options->test_tx) {
-    rc = test_tx(*hw, options->test_tx);
-  } else if (options->test_switch) {
-    rc = test_switch(*hw, options->test_switch);
-  } else if (options->test_sta) {
+  if (run_opt.test_rx) {
+    rc = test_rx(*hw, run_opt.test_rx);
+  } else if (run_opt.test_tx) {
+    rc = test_tx(*hw, run_opt.test_tx);
+  } else if (run_opt.test_switch) {
+    rc = test_switch(*hw, run_opt.test_switch);
+  } else if (run_opt.test_sta) {
     say("test-sta: use --sta-config with a real 5 GHz network");
     rc = 0;
   } else {
@@ -1260,9 +1297,9 @@ int main(int argc, char **argv) {
       timeEndPeriod(1);
       return 1;
     }
-    Relay relay(*hw, pipe, *options);
-    relay.channel = options->channel;
-    relay.width = options->width;
+    Relay relay(*hw, pipe, run_opt);
+    relay.channel = run_opt.channel;
+    relay.width = run_opt.width;
 
     std::thread reader([&] {
       while (!g_stop && pipe.wait_for_client()) {
@@ -1290,16 +1327,11 @@ int main(int argc, char **argv) {
     });
 
     std::thread tap_thread;
-    if (!options->sta_config.empty()) {
-      StaConfig cfg;
-      std::string err;
-      const bool loaded = cfg.load(options->sta_config, err);
-      /* The file holds the Wi-Fi password: gone once read. */
-      DeleteFileA(options->sta_config.c_str());
-      if (!loaded) {
-        say("station config: %s", err.c_str());
+    if (sta_requested) {
+      if (!sta_loaded) {
+        say("station config: %s", sta_err.c_str());
         say("event: wifi failed");
-      } else if (relay.start_station(cfg)) {
+      } else if (relay.start_station(sta_cfg)) {
         WifiStation *station = relay.station();
         tap_thread = std::thread([&relay, station] {
           std::vector<uint8_t> eth;
@@ -1347,17 +1379,20 @@ int main(int argc, char **argv) {
         }
         relay.push({kScanRequest, ssid});
       }
+      if (GetFileType(GetStdHandle(STD_INPUT_HANDLE)) == FILE_TYPE_PIPE) {
+        g_stop = true;
+      }
     }).detach();
 
     std::thread timer;
-    if (options->run_for)
-      timer = std::thread([seconds = options->run_for] {
+    if (run_opt.run_for)
+      timer = std::thread([seconds = run_opt.run_for] {
         const auto end = Clock::now() + std::chrono::seconds(seconds);
         while (!g_stop && Clock::now() < end) Sleep(100);
         g_stop = true;
       });
 
-    say("ready on channel %u, waiting for a client", options->channel);
+    say("ready on channel %u, waiting for a client", run_opt.channel);
     relay.run();
     relay.report();
     g_stop = true;
