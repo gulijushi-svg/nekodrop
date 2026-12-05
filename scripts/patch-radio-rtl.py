@@ -224,13 +224,13 @@ else:
 
 if MARKER in text:
     print('winawdl_radio.cpp: already patched')
-    sys.exit(0)
-for what, old in (('forward_received', FWD), ('the receive check', RX_OLD), ('the pipe loop', LOOP_OLD)):
-    if text.count(old) != 1:
-        sys.exit(f'winawdl_radio.cpp: {what} moved; update patch-radio-rtl.py')
-text = text.replace(FWD, HELPER + FWD).replace(RX_OLD, RX_NEW).replace(LOOP_OLD, LOOP_NEW)
-radio.write_text(text, encoding='utf-8')
-print('winawdl_radio.cpp: the radio reports the phone\'s 5 GHz AWDL channel')
+else:
+    for what, old in (('forward_received', FWD), ('the receive check', RX_OLD), ('the pipe loop', LOOP_OLD)):
+        if text.count(old) != 1:
+            sys.exit(f'winawdl_radio.cpp: {what} moved; update patch-radio-rtl.py')
+    text = text.replace(FWD, HELPER + FWD).replace(RX_OLD, RX_NEW).replace(LOOP_OLD, LOOP_NEW)
+    radio.write_text(text, encoding='utf-8')
+    print('winawdl_radio.cpp: the radio reports the phone\'s 5 GHz AWDL channel')
 
 # Enable RTL8852BE (DEVOURER_KESTREL_8852B=ON) in winawdl/radio/CMakeLists.txt.
 cmake = pathlib.Path(sys.argv[1]) / 'radio' / 'CMakeLists.txt'
@@ -251,3 +251,95 @@ else:
         sys.exit('radio/CMakeLists.txt: KESTREL options moved; update patch-radio-rtl.py')
     cmake.write_text(ctext.replace(CMAKE_OLD, CMAKE_NEW), encoding='utf-8')
     print('radio/CMakeLists.txt: enabled DEVOURER_KESTREL_8852B for RTL8852BE')
+
+# Keep on-die Bluetooth alive on RTL8852BE PCIe combo cards (upstream/devourer/src/kestrel/HalKestrel.cpp).
+hal = pathlib.Path(sys.argv[1]) / 'upstream' / 'devourer' / 'src' / 'kestrel' / 'HalKestrel.cpp'
+htext = hal.read_text(encoding='utf-8')
+BT_MARKER = 'nekodrop (8852BE BT coex)'
+DEINIT_OLD = NL.join([
+    'void HalKestrel::pcie_deinit() {',
+    '  /* rtw89_pci_ops_deinit: LTR off, DMA stopped, indices cleared. The rtw89',
+])
+DEINIT_NEW = NL.join([
+    'void HalKestrel::pcie_deinit() {',
+    '  /* nekodrop (8852BE BT coex): release BT/WL coexistence ownership on 8852B',
+    '   * combo cards before stopping DMA so on-die Bluetooth regains the RF. */',
+    '  if (_variant != ChipVariant::C8852C && _pcie) {',
+    '    namespace r = kestrel::reg;',
+    '    write_lte(r::R_AX_LTE_SW_CFG_1,',
+    '              r::B_AX_GNT_WL_RFC_S0_SW_CTRL | r::B_AX_GNT_WL_BB_S0_SW_CTRL |',
+    '                  r::B_AX_GNT_BT_RFC_S0_SW_VAL | r::B_AX_GNT_BT_RFC_S0_SW_CTRL |',
+    '                  r::B_AX_GNT_BT_BB_S0_SW_VAL | r::B_AX_GNT_BT_BB_S0_SW_CTRL |',
+    '                  r::B_AX_GNT_WL_RFC_S1_SW_CTRL | r::B_AX_GNT_WL_BB_S1_SW_CTRL |',
+    '                  r::B_AX_GNT_BT_RFC_S1_SW_VAL | r::B_AX_GNT_BT_RFC_S1_SW_CTRL |',
+    '                  r::B_AX_GNT_BT_BB_S1_SW_VAL | r::B_AX_GNT_BT_BB_S1_SW_CTRL);',
+    '    write_lte(r::R_AX_LTE_SW_CFG_2,',
+    '              r::B_AX_GNT_WL_RX_SW_CTRL | r::B_AX_GNT_WL_TX_SW_CTRL |',
+    '                  r::B_AX_GNT_BT_RX_SW_VAL | r::B_AX_GNT_BT_RX_SW_CTRL |',
+    '                  r::B_AX_GNT_BT_TX_SW_VAL | r::B_AX_GNT_BT_TX_SW_CTRL);',
+    '    const uint8_t sdio3 = _device.rtw_read8(r::R_AX_SYS_SDIO_CTRL + 3);',
+    '    _device.rtw_write8(r::R_AX_SYS_SDIO_CTRL + 3,',
+    '                       static_cast<uint8_t>(sdio3 & ~(1u << 2)));',
+    '  }',
+    '  /* rtw89_pci_ops_deinit: LTR off, DMA stopped, indices cleared. The rtw89',
+])
+COEX_OLD = NL.join([
+    '  if (_variant != ChipVariant::C8852C) {',
+    '    write_lte(r::R_AX_LTE_SW_CFG_1,',
+    '              r::B_AX_GNT_WL_RFC_S0_SW_VAL | r::B_AX_GNT_WL_RFC_S0_SW_CTRL |',
+    '                  r::B_AX_GNT_WL_BB_S0_SW_VAL | r::B_AX_GNT_WL_BB_S0_SW_CTRL |',
+    '                  r::B_AX_GNT_BT_RFC_S0_SW_CTRL | r::B_AX_GNT_BT_BB_S0_SW_CTRL |',
+    '                  r::B_AX_GNT_WL_RFC_S1_SW_VAL | r::B_AX_GNT_WL_RFC_S1_SW_CTRL |',
+    '                  r::B_AX_GNT_WL_BB_S1_SW_VAL | r::B_AX_GNT_WL_BB_S1_SW_CTRL |',
+    '                  r::B_AX_GNT_BT_RFC_S1_SW_CTRL | r::B_AX_GNT_BT_BB_S1_SW_CTRL);',
+    '    /* (WL_RX_CTRL is preserved-if-set in the vendor; the CTRL_2=0 write above',
+    '     * just cleared it, so it folds to 0 here.) */',
+    '    write_lte(r::R_AX_LTE_SW_CFG_2,',
+    '              r::B_AX_GNT_WL_RX_SW_VAL | r::B_AX_GNT_WL_RX_SW_CTRL |',
+    '                  r::B_AX_GNT_WL_TX_SW_VAL | r::B_AX_GNT_WL_TX_SW_CTRL |',
+    '                  r::B_AX_GNT_BT_RX_SW_CTRL | r::B_AX_GNT_BT_TX_SW_CTRL);',
+    '  }',
+])
+COEX_NEW = NL.join([
+    '  if (_variant != ChipVariant::C8852C) {',
+    '    if (_pcie) {',
+    '      write_lte(r::R_AX_LTE_SW_CFG_1,',
+    '                r::B_AX_GNT_WL_RFC_S0_SW_VAL | r::B_AX_GNT_WL_RFC_S0_SW_CTRL |',
+    '                    r::B_AX_GNT_WL_BB_S0_SW_VAL | r::B_AX_GNT_WL_BB_S0_SW_CTRL |',
+    '                    r::B_AX_GNT_BT_RFC_S0_SW_VAL | r::B_AX_GNT_BT_RFC_S0_SW_CTRL |',
+    '                    r::B_AX_GNT_BT_BB_S0_SW_VAL | r::B_AX_GNT_BT_BB_S0_SW_CTRL |',
+    '                    r::B_AX_GNT_WL_RFC_S1_SW_VAL | r::B_AX_GNT_WL_RFC_S1_SW_CTRL |',
+    '                    r::B_AX_GNT_WL_BB_S1_SW_VAL | r::B_AX_GNT_WL_BB_S1_SW_CTRL |',
+    '                    r::B_AX_GNT_BT_RFC_S1_SW_VAL | r::B_AX_GNT_BT_RFC_S1_SW_CTRL |',
+    '                    r::B_AX_GNT_BT_BB_S1_SW_VAL | r::B_AX_GNT_BT_BB_S1_SW_CTRL);',
+    '      write_lte(r::R_AX_LTE_SW_CFG_2,',
+    '                r::B_AX_GNT_WL_RX_SW_VAL | r::B_AX_GNT_WL_RX_SW_CTRL |',
+    '                    r::B_AX_GNT_WL_TX_SW_VAL | r::B_AX_GNT_WL_TX_SW_CTRL |',
+    '                    r::B_AX_GNT_BT_RX_SW_VAL | r::B_AX_GNT_BT_RX_SW_CTRL |',
+    '                    r::B_AX_GNT_BT_TX_SW_VAL | r::B_AX_GNT_BT_TX_SW_CTRL);',
+    '    } else {',
+    '      write_lte(r::R_AX_LTE_SW_CFG_1,',
+    '                r::B_AX_GNT_WL_RFC_S0_SW_VAL | r::B_AX_GNT_WL_RFC_S0_SW_CTRL |',
+    '                    r::B_AX_GNT_WL_BB_S0_SW_VAL | r::B_AX_GNT_WL_BB_S0_SW_CTRL |',
+    '                    r::B_AX_GNT_BT_RFC_S0_SW_CTRL | r::B_AX_GNT_BT_BB_S0_SW_CTRL |',
+    '                    r::B_AX_GNT_WL_RFC_S1_SW_VAL | r::B_AX_GNT_WL_RFC_S1_SW_CTRL |',
+    '                    r::B_AX_GNT_WL_BB_S1_SW_VAL | r::B_AX_GNT_WL_BB_S1_SW_CTRL |',
+    '                    r::B_AX_GNT_BT_RFC_S1_SW_CTRL | r::B_AX_GNT_BT_BB_S1_SW_CTRL);',
+    '      /* (WL_RX_CTRL is preserved-if-set in the vendor; the CTRL_2=0 write above',
+    '       * just cleared it, so it folds to 0 here.) */',
+    '      write_lte(r::R_AX_LTE_SW_CFG_2,',
+    '                r::B_AX_GNT_WL_RX_SW_VAL | r::B_AX_GNT_WL_RX_SW_CTRL |',
+    '                    r::B_AX_GNT_WL_TX_SW_VAL | r::B_AX_GNT_WL_TX_SW_CTRL |',
+    '                    r::B_AX_GNT_BT_RX_SW_CTRL | r::B_AX_GNT_BT_TX_SW_CTRL);',
+    '    }',
+    '  }',
+])
+if BT_MARKER in htext:
+    print('HalKestrel.cpp: 8852BE BT coex already patched')
+else:
+    for what, old in (('pcie_deinit', DEINIT_OLD), ('coex_mac_init', COEX_OLD)):
+        if htext.count(old) != 1:
+            sys.exit(f'HalKestrel.cpp: {what} moved; update patch-radio-rtl.py')
+    htext = htext.replace(DEINIT_OLD, DEINIT_NEW).replace(COEX_OLD, COEX_NEW)
+    hal.write_text(htext, encoding='utf-8')
+    print('HalKestrel.cpp: kept on-die Bluetooth alive on RTL8852BE PCIe')
