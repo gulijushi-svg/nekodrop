@@ -192,6 +192,7 @@ public:
         _hw_bssid = {};
         _hw_mac_channel = 44;
         _hw_mac_width_mhz = 20;
+        _initial_channel_tuned = false;
 
         _awdl_slot = {};
         _sta_slot = {};
@@ -268,6 +269,7 @@ public:
         _awdl_slot = {};
         _sta_slot = {};
         _ba_active = false;
+        _initial_channel_tuned = false;
         _open.store(false, std::memory_order_release);
     }
 
@@ -376,7 +378,7 @@ public:
         }
 
         const bool same_band = (prev_ch <= 14) == (!plan.is_5g);
-        const bool can_fast_retune = same_band && prev_w == 20 && plan.width_mhz == 20;
+        const bool can_fast_retune = _initial_channel_tuned && same_band && prev_w == 20 && plan.width_mhz == 20;
 
         if (can_fast_retune) {
             _radio->FastRetune(plan.channel, /*cache_rf=*/true);
@@ -391,6 +393,7 @@ public:
             sc.ChannelWidth = to_channel_width(plan.width_mhz);
             sc.Band = 0;
             _radio->SetMonitorChannel(sc);
+            _initial_channel_tuned = true;
         }
 
         _current_channel.store(plan.channel, std::memory_order_release);
@@ -758,6 +761,7 @@ private:
     uint8_t _current_center = 44;
 
     bool _hw_identity_armed = false;
+    bool _initial_channel_tuned = false;
     RtlIdentityMode _active_mode = RtlIdentityMode::Monitor;
     std::array<uint8_t, 6> _hw_own{};
     std::array<uint8_t, 6> _hw_bssid{};
