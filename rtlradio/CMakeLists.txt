@@ -9,11 +9,11 @@
 cmake_minimum_required(VERSION 3.20)
 
 # devourer only picks the vcpkg toolchain when it is the top-level project.
-if(WIN32 AND NOT "$ENV{VCPKG_ROOT}" STREQUAL "")
+if(WIN32 AND NOT DEFINED CMAKE_TOOLCHAIN_FILE AND NOT "$ENV{VCPKG_ROOT}" STREQUAL "")
     set(CMAKE_TOOLCHAIN_FILE "$ENV{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake")
 endif()
 
-project(rtlradio CXX)
+project(rtlradio CXX C)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -64,15 +64,20 @@ add_library(rtl_stashared STATIC
 )
 target_include_directories(rtl_stashared PUBLIC ${IWX_SRC})
 target_compile_definitions(rtl_stashared PRIVATE ${RTL_DEFS})
-target_compile_options(rtl_stashared PRIVATE ${RTL_OPTS})
+if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    target_compile_options(rtl_stashared PRIVATE ${RTL_OPTS})
+else()
+    target_compile_options(rtl_stashared PRIVATE /W3 /EHsc /wd4005 /utf-8)
+endif()
 target_link_libraries(rtl_stashared PUBLIC bcrypt setupapi)
 
 # The frozen-contract devourer adapter (rtl_hw_devourer.cpp, Agent Anti).
 add_library(rtl_hw STATIC src/rtl_hw_devourer.cpp)
-target_include_directories(rtl_hw PUBLIC
-    src
-    "${WINAWDL_ROOT}/upstream/devourer/src"
-    "${WINAWDL_ROOT}/driver/regproxy"
+target_include_directories(rtl_hw
+    PUBLIC src
+    PRIVATE
+        "${WINAWDL_ROOT}/upstream/devourer/src"
+        "${WINAWDL_ROOT}/driver/regproxy"
 )
 target_compile_definitions(rtl_hw PRIVATE ${RTL_DEFS} DEVOURER_HAVE_PCIE=1)
 target_compile_options(rtl_hw PRIVATE ${RTL_OPTS})

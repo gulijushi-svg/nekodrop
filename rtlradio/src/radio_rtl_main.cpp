@@ -522,25 +522,34 @@ private:
     }
     if (!item.fcs_ok) return;
     ++_rx;
-    if (len < 24) return;
-    if (_own_set && std::memcmp(f + 10, _own.data(), 6) == 0) return;
+    if (len < 10) return;
+    if (_own_set && len >= 16 && std::memcmp(f + 10, _own.data(), 6) == 0) return;
 
     note_bss(item);
 
-    /* The station gets the frames of its own BSS on its channel first:
-     * RtlStation opens CCMP, drops repeats and tells whether the frame was
-     * its own.  The BSSID check keeps same-channel AWDL group traffic out of
-     * the station path. */
-    if (_sta_dev && item.channel == _sta_dev->channel() && len >= 24 &&
-        std::memcmp(f + 16, _sta_bssid.data(), 6) == 0) {
-      RtlRxFrame station_frame{f, len, item.channel, item.dbm, item.timestamp_us, item.fcs_ok,
-                               item.decrypted};
-      if (_sta_dev->receive(station_frame)) {
-        RxFrame out{};
-        while (_sta_dev->take(out)) _sta->on_frame(out);
+    /* Route station BSS frames via WifiStation::owns() (handles FromDS addr2 == BSSID
+     * for downlink data frames as well as management/beacon frames) plus BAR frames. */
+    if (station_on_air() && len >= 20) {
+      const RxFrame r{f, len, item.dbm, item.channel, 0, 0, false};
+      const bool bar = (f[0] & 0xfc) == 0x84 && std::memcmp(f + 10, _sta_dev->ap(), 6) == 0;
+      if (bar || _sta->owns(r)) {
+        RtlRxFrame station_frame{f, len, item.channel, item.dbm, item.timestamp_us,
+                                 item.fcs_ok, item.decrypted};
+        if (_sta_dev->receive(station_frame)) {
+          RxFrame out{};
+          while (_sta_dev->take(out)) _sta->on_frame(out);
+        }
         return;
       }
     }
+    if (station_only()) return;
+
+    /* A block-ack request (20 bytes) moves the receive window of an open AWDL session. */
+    if (_rx_reorder.active() && len >= 20 && f[0] == 0x84) {
+      _rx_reorder.window_moved(f, len, _pipe);
+      return;
+    }
+    if (len < 24) return;
 
     if (is_awdl(f, len)) {
       ++_rx_awdl;
@@ -569,11 +578,6 @@ private:
      * the daemon answers the handshake. */
     if (to_us && is_action(fc_of(f)) && len >= 24 + 3 && f[24] == 3) {
       block_ack_action(item);
-      return;
-    }
-    /* A block-ack request moves the receive window of an open session. */
-    if (_rx_reorder.active() && len >= 20 && f[0] == 0x84) {
-      _rx_reorder.window_moved(f, len, _pipe);
       return;
     }
 
@@ -651,6 +655,12 @@ private:
       ClientMsg message = std::move(local.front());
       local.pop_front();
       handle(message);
+      did = true;
+    }
+    std::vector<uint8_t> shm_payload;
+    while (_pending.size() < 4096 && _pipe.pop_shm_tx(shm_payload)) {
+      _pending.push_back(ClientMsg{RADIO_LINK_TX, std::move(shm_payload), Clock::now()});
+      shm_payload.clear();
       did = true;
     }
     return did;
@@ -854,10 +864,10 @@ private:
                            state == WifiStation::State::Handshake;
       if (s == channel) {
         want = channel;
-        want_width = width;
+        want_width = _sta_dev->associated() ? (std::max)(width, _sta_dev->width()) : width;
       } else if (joining) {
         want = s;
-        want_width = width;
+        want_width = _sta_dev->width();
       } else if (state == WifiStation::State::Running &&
                  Clock::now() - _running_since < std::chrono::seconds(3)) {
         want = s;
@@ -995,9 +1005,6 @@ private:
     _scan.active = true;
     _scan.ssid = ssid;
     _scan.started = Clock::now();
-    _hw.set_identity(RtlIdentityMode::Monitor, Mac{}, 0);
-    _identity_mode = RtlIdentityMode::Monitor;
-    _identity_valid = true;
     for (uint8_t c = 36; c <= 64; c += 4) _scan.channels.push_back(c);
     for (uint8_t c = 100; c <= 144; c += 4) _scan.channels.push_back(c);
     for (uint8_t c = 149; c <= 165; c += 4) _scan.channels.push_back(c);
@@ -1023,6 +1030,9 @@ private:
       _hw.set_tx_kick_deferred(false);
       _scan.ps_done = true;
       if (_sta_dev) _sta_dev->on_channel(false);
+      _hw.set_identity(RtlIdentityMode::Monitor, Mac{}, 0);
+      _identity_mode = RtlIdentityMode::Monitor;
+      _identity_valid = true;
     }
     if (_scan.until != Clock::time_point{} && now < _scan.until) return 0;
     if (_scan.next >= _scan.channels.size()) {
@@ -1309,6 +1319,10 @@ int main(int argc, char **argv) {
       char line[128];
       while (!g_stop && std::fgets(line, sizeof(line), stdin)) {
         line[std::strcspn(line, "\r\n")] = 0;
+        if (std::strcmp(line, "quit") == 0) {
+          g_stop = true;
+          break;
+        }
         if (std::strcmp(line, "panel-open") == 0 || std::strcmp(line, "panel-closed") == 0) {
           g_panel_open.store(std::strcmp(line, "panel-open") == 0, std::memory_order_relaxed);
           continue;
