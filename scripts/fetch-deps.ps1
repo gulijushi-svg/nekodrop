@@ -8,7 +8,9 @@
 #   winlibs MinGW   GCC for awdld
 #   WDK (NuGet)     UMDF headers and tools, only when no WDK is installed
 # Pinned to the versions nekodrop is tested with; the downloads are checked by SHA-256.
-param([switch]$Rtw89Only)
+# -Rtw89Only fetches just the RTL8922AE firmware, -RtlRadioOnly just winawdl and devourer
+# (what the Realtek radio nekodrop-radio-rtl.exe and scripts\patch-radio-rtl.py need).
+param([switch]$Rtw89Only, [switch]$RtlRadioOnly)
 
 $ErrorActionPreference = 'Stop'
 $tp = Join-Path (Split-Path $PSScriptRoot -Parent) 'third_party'
@@ -50,6 +52,15 @@ function Get-Rtw89Firmware {
 
 if ($Rtw89Only) {
   Get-Rtw89Firmware
+  return
+}
+
+if ($RtlRadioOnly) {
+  # The Realtek radio (rtlradio/ -> nekodrop-radio-rtl.exe): winawdl's radio sources and
+  # devourer, the HAL it links. scripts\patch-radio-rtl.py patches both (peer channel, low
+  # DMA pages, and the RTL8852BE BT-Coex fixes) before anything is built.
+  Get-Repo winawdl https://github.com/raph559/winawdl.git 0db7031589dc2bca03c0893db341176376962047
+  Get-Repo 'winawdl\upstream\devourer' https://github.com/xiaoyueRX/devourer.git 5392cec53545c352c12bdf42880c4941c844d592
   return
 }
 

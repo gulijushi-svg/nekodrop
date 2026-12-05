@@ -14,9 +14,13 @@ on:
       - 'mtradio/src/dma.cpp'
       - 'mtradio/src/dma.h'
       - 'iwxradio/src/**'
+      - 'rtlradio/**'
       - 'rtw89radio/**'
+      - 'app/service/CardCatalog.cs'
+      - 'app/service/RadioBackends.cs'
       - 'scripts/build-radio-rtw89.ps1'
       - 'scripts/fetch-deps.ps1'
+      - 'scripts/patch-radio-rtl.py'
       - 'scripts/toolchain.ps1'
   workflow_call:
     outputs:
@@ -38,8 +42,95 @@ jobs:
       - name: Build RTL8922AE radio and self-test
         shell: pwsh
         run: .\scripts\build-radio-rtw89.ps1
+  rtlradio:
+    # The Realtek radio (rtlradio/ -> nekodrop-radio-rtl.exe) that the RTL8852BE runs in
+    # Concurrent mode beside the RTL8852CE's exclusive one. Order matters: fetch-deps
+    # (winawdl + devourer) -> patch-radio-rtl.py (peer channel, low DMA pages, and the
+    # 8852BE BT-Coex fixes in devourer's HalKestrel.cpp) -> CMake -> the app's radio folder.
+    # The build steps are skipped, with a warning, until rtlradio\CMakeLists.txt is in the tree.
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch winawdl and devourer
+        shell: pwsh
+        run: .\scripts\fetch-deps.ps1 -RtlRadioOnly
+      - name: Patch winawdl's radio and devourer (RTL8852BE BT-Coex)
+        shell: pwsh
+        run: |
+          & python -I .\scripts\patch-radio-rtl.py .\third_party\winawdl
+          if ($LASTEXITCODE -ne 0) { throw 'RTL radio patch failed' }
+          # The BT-Coex patches are a red line: without them the 8852BE's on-die Bluetooth
+          # is silenced and pcie_deinit() leaves the RF with Wi-Fi.
+          $hal = '.\third_party\winawdl\upstream\devourer\src\kestrel\HalKestrel.cpp'
+          if (-not (Test-Path $hal)) { throw "devourer sources missing at $hal" }
+          if (-not (Select-String -Path $hal -SimpleMatch 'nekodrop (8852BE BT coex)' -Quiet)) {
+            throw "the RTL8852BE BT-Coex patch is missing from $hal"
+          }
+      - name: Build nekodrop-radio-rtl.exe (rtlradio/)
+        if: hashFiles('rtlradio/CMakeLists.txt') != ''
+        shell: pwsh
+        run: |
+          . .\scripts\toolchain.ps1
+          $tools = Initialize-Toolchain
+          $repo = $PWD.Path
+          $winawdl = Join-Path $repo 'third_party\winawdl'
+          $vcpkgCandidates = New-Object System.Collections.Generic.List[string]
+          foreach ($c in $env:VCPKG_ROOT, $env:VCPKG_INSTALLATION_ROOT, 'C:\vcpkg') {
+            if ($c) { $vcpkgCandidates.Add($c) }
+          }
+          if ($tools.VsRoot) { $vcpkgCandidates.Add((Join-Path $tools.VsRoot 'VC\vcpkg')) }
+          foreach ($pf in $env:ProgramFiles, ${env:ProgramFiles(x86)}) {
+            if (-not $pf) { continue }
+            foreach ($edition in 'Enterprise', 'Professional', 'Community', 'BuildTools') {
+              $vcpkgCandidates.Add((Join-Path $pf "Microsoft Visual Studio\2022\$edition\VC\vcpkg"))
+            }
+          }
+          $vcpkgRoot = $null
+          foreach ($c in $vcpkgCandidates) {
+            if ((Test-Path (Join-Path $c 'vcpkg.exe')) -and (Test-Path (Join-Path $c 'scripts\buildsystems\vcpkg.cmake'))) {
+              $vcpkgRoot = $c
+              break
+            }
+          }
+          if (-not $vcpkgRoot) { throw "vcpkg not found (need vcpkg.exe and scripts\buildsystems\vcpkg.cmake)" }
+          $env:VCPKG_ROOT = $vcpkgRoot
+          $build = Join-Path $repo 'build\rtlradio-concurrent'
+          & $tools.CMake -S (Join-Path $repo 'rtlradio') -B $build -G Ninja `
+            "-DCMAKE_MAKE_PROGRAM=$($tools.Ninja)" `
+            "-DCMAKE_C_COMPILER=$($tools.Cl)" `
+            "-DCMAKE_CXX_COMPILER=$($tools.Cl)" `
+            -DCMAKE_BUILD_TYPE=Release `
+            "-DCMAKE_TOOLCHAIN_FILE=$vcpkgRoot\scripts\buildsystems\vcpkg.cmake" `
+            "-DVCPKG_MANIFEST_DIR=$winawdl\deps" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows-static `
+            -DDEVOURER_KESTREL_8852B=ON `
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+          if ($LASTEXITCODE -ne 0) { throw "cmake configure failed ($LASTEXITCODE)" }
+          & $tools.CMake --build $build
+          if ($LASTEXITCODE -ne 0) { throw "build failed ($LASTEXITCODE)" }
+          $exe = @('nekodrop-radio-rtl.exe', 'winawdl_radio.exe') | ForEach-Object { Join-Path $build $_ } |
+                 Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $exe) {
+            $built = @(Get-ChildItem $build -Filter *.exe -Recurse | Select-Object -ExpandProperty Name)
+            throw "nekodrop-radio-rtl.exe not found in $build; built: $($built -join ', ')"
+          }
+          # The app's radio folder: what build-installer.ps1 stages as radio\nekodrop-radio-rtl.exe.
+          $out = Join-Path $repo 'build\stage\radio'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          Copy-Item $exe (Join-Path $out 'nekodrop-radio-rtl.exe') -Force
+          Get-ChildItem $build -Filter *.exe | Select-Object Name, Length
+      - name: No rtlradio sources yet
+        if: hashFiles('rtlradio/CMakeLists.txt') == ''
+        run: echo "::warning::rtlradio\CMakeLists.txt is not in this ref; merge feat/rtl8852be-hal, -sta and -daemon first"
+      - uses: actions/upload-artifact@v4
+        if: hashFiles('rtlradio/CMakeLists.txt') != ''
+        with:
+          name: nekodrop-radio-rtl
+          path: build/stage/radio/nekodrop-radio-rtl.exe
+          if-no-files-found: error
   installer:
     if: github.event_name != 'pull_request'
+    needs: rtlradio
     runs-on: windows-2025
     outputs:
       signed: ${{ steps.signed.outputs.signed }}
@@ -68,6 +159,27 @@ jobs:
       - name: Build
         shell: pwsh
         run: .\scripts\build-installer.ps1
+      - uses: actions/download-artifact@v4
+        if: hashFiles('rtlradio/CMakeLists.txt') != ''
+        with:
+          name: nekodrop-radio-rtl
+          path: build/rtlradio-concurrent
+      - name: Stage the Realtek radio from rtlradio/ (RTL8852BE Concurrent)
+        if: hashFiles('rtlradio/CMakeLists.txt') != ''
+        shell: pwsh
+        run: |
+          # build-installer.ps1 staged winawdl's radio as radio\nekodrop-radio-rtl.exe. The
+          # RTL8852BE's Concurrent mode passes --sta-config, which only the rtlradio/ daemon
+          # takes, so the installer is repacked with the one the rtlradio job built (patch
+          # applied, 8852BE BT-Coex in place) — the command build-installer.ps1 itself runs.
+          $new = 'build\rtlradio-concurrent\nekodrop-radio-rtl.exe'
+          if (-not (Test-Path $new)) { throw "the rtlradio artifact is missing: $new" }
+          Copy-Item $new build\stage\radio\nekodrop-radio-rtl.exe -Force
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { throw "Inno Setup not found: $iscc" }
+          & $iscc installer\nekodrop.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed ($LASTEXITCODE)" }
+          Get-ChildItem build\nekodrop-*-setup.exe | Select-Object Name, Length
       - name: Bluetooth beacon script (dry run, Windows PowerShell 5.1)
         shell: pwsh
         run: |

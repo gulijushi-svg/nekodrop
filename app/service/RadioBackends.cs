@@ -121,19 +121,33 @@ public sealed class IwxRadioBackend : IRadioBackend
 }
 
 /// <summary>
-/// Realtek RTL8852CE: winawdl's radio (winawdl_radio.exe on raph559/devourer's
-/// Windows PCIe backend), shipped as nekodrop-radio-rtl.exe. Monitor and
-/// inject only, no station: CardCatalog runs it on demand.
+/// Realtek RTL8852CE / RTL8852BE: winawdl's radio (winawdl_radio.exe on raph559/devourer's
+/// Windows PCIe backend), shipped as nekodrop-radio-rtl.exe. The RTL8852CE is monitor and
+/// inject only, no station, so CardCatalog runs it on demand and its command line never
+/// changes; the RTL8852BE (rtlradio/) runs a 5 GHz Wi-Fi station beside AWDL and takes
+/// --sta-config in Concurrent mode.
 /// </summary>
 public sealed class DevourerRadioBackend : IRadioBackend
 {
     public RadioBackendKind Kind => RadioBackendKind.Devourer;
     public string ExeName => "nekodrop-radio-rtl.exe";
 
-    /// <summary>Only awdld's side of the high-throughput mode reaches this card.</summary>
+    /// <summary>Only awdld's side of the high-throughput mode reaches these cards. The
+    /// RTL8852BE station gets no data-plane acceleration switch: KestrelFw::fw_ba_cam() is
+    /// 8852C only, so RX Block Ack stays off on the 8852B
+    /// (docs/RTL8852BE-CONCURRENT-DESIGN.md).</summary>
     public RadioOptions Supported(AdapterProfile profile) => RadioOptions.HighThroughput;
 
-    public IReadOnlyList<string> BuildArgs(RadioStart s) => [s.Channel.ToString(), "--width", s.Width.ToString()];
+    public IReadOnlyList<string> BuildArgs(RadioStart s)
+    {
+        var args = new List<string> { s.Channel.ToString(), "--width", s.Width.ToString() };
+        // Concurrent mode: the station's config (ssid, channel, TAP, key). A card whose radio
+        // has no station (RTL8852CE) never gets it, whatever the caller passes, so its
+        // command line stays exactly what it was.
+        if (s.StaConf is not null && s.Profile.Capabilities.SupportsConcurrentWifi)
+            args.AddRange(["--sta-config", s.StaConf]);
+        return args;
+    }
 }
 
 /// <summary>

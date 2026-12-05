@@ -6,7 +6,9 @@ public enum RadioBackendKind
 {
     /// <summary>nekodrop-radio: the Intel 22000 / AX210 driver ported from ForbiddenItlwm (iwxradio).</summary>
     Iwx,
-    /// <summary>winawdl's devourer (Realtek RTL8852CE): monitor and inject only, no station.</summary>
+    /// <summary>winawdl's devourer (Realtek RTL8852CE): monitor and inject only, no station.
+    /// The RTL8852BE runs the same daemon built from rtladio/, which adds a 5 GHz station
+    /// beside AWDL (Concurrent) and keeps monitor/inject only without --sta-config.</summary>
     Devourer,
     /// <summary>nekodrop-radio-rtw89: the Realtek RTL8922AE user-mode driver (rtw89radio/): AWDL monitor/inject on demand.</summary>
     Rtw89,
@@ -112,6 +114,15 @@ public static class CardCatalog
     static readonly AdapterCapabilities MtkRadioCaps = new(true, false, false, false, 0x100000, StationOn24GHz: false);
     static readonly AdapterCapabilities MtkRadioOnDemandCaps = new(false, false, false, false, 0x100000, StationOn24GHz: false);
     static readonly string[] MtkRadioProviders = ["MediaTek", "AMD"];
+    /* RTL8852BE (rtlradio/, nekodrop-radio-rtl.exe): the radio runs a Wi-Fi station beside
+     * AWDL, time-sharing the card's one channel, so Concurrent is unlocked. This first
+     * version joins 5 GHz networks only (docs/RTL8852BE-CONCURRENT-DESIGN.md): with
+     * StationOn24GHz off the service looks for the network's 5 GHz access point and hands
+     * the card back to Windows (AirDrop on demand) when it has none, so a 2.4 GHz link is
+     * never dropped without a word. No fast send, no A-MPDU, no kernel driver, and no
+     * data-plane acceleration switch: fw_ba_cam() is 8852C only, so RX Block Ack stays off
+     * on the 8852B. Its registers sit in a 1 MiB BAR (>= 64 KiB), as the RTL8852CE's. */
+    static readonly AdapterCapabilities Rtl8852BeCaps = new(true, false, false, false, 0x10000, StationOn24GHz: false);
 
     static AdapterProfile Intel(string device, string family) =>
         new("8086", device, "Intel", family, RadioBackendKind.Iwx, AdapterCapabilities.IntelDefault,
@@ -150,11 +161,9 @@ public static class CardCatalog
         new AdapterProfile("10EC", "C852", "Realtek", "RTL8852CE", RadioBackendKind.Devourer,
             new AdapterCapabilities(false, false, false, false, 0x10000),
             ProxyInf, ProxyService, ProxyProvider, ["Realtek"], Active: true),
-        new AdapterProfile("10EC", "B852", "Realtek", "RTL8852BE", RadioBackendKind.Devourer,
-            new AdapterCapabilities(false, false, false, false, 0x10000),
+        new AdapterProfile("10EC", "B852", "Realtek", "RTL8852BE", RadioBackendKind.Devourer, Rtl8852BeCaps,
             ProxyInf, ProxyService, ProxyProvider, ["Realtek"], Active: true),
-        new AdapterProfile("10EC", "B85B", "Realtek", "RTL8852BE", RadioBackendKind.Devourer,
-            new AdapterCapabilities(false, false, false, false, 0x10000),
+        new AdapterProfile("10EC", "B85B", "Realtek", "RTL8852BE", RadioBackendKind.Devourer, Rtl8852BeCaps,
             ProxyInf, ProxyService, ProxyProvider, ["Realtek"], Active: true),
         // Built-in Realtek RTL8922AE (rtw89radio/, nekodrop-radio-rtw89.exe):
         // AWDL monitor and inject only (on-demand), 1 MiB BAR0.
@@ -239,6 +248,27 @@ public static class CardCatalog
     public static NetMode EffectiveMode(NetMode requested, AdapterCapabilities caps) =>
         requested == NetMode.Concurrent && !caps.SupportsConcurrentWifi ? NetMode.OnDemand : requested;
 
+    /// <summary>
+    /// Whether a card may keep Windows' Wi-Fi beside AirDrop on `wifiChannel`: a card whose
+    /// station joins 5 GHz only (RTL8852BE, MT7902, MT7922/MT7925) cannot share a 2.4 GHz
+    /// channel with AWDL, and a radio without a station cannot keep Wi-Fi at all.
+    /// </summary>
+    public static bool ConcurrentOnChannel(AdapterCapabilities caps, int wifiChannel) =>
+        caps.SupportsConcurrentWifi && (caps.StationOn24GHz || wifiChannel > 14);
+
+    /// <summary>
+    /// The mode for a card whose Windows Wi-Fi is on `wifiChannel`: as EffectiveMode, and
+    /// Concurrent on a 2.4 GHz network becomes OnDemand for a card that joins 5 GHz only,
+    /// so Windows keeps the link and AirDrop runs on demand instead of the Wi-Fi dropping
+    /// without a word. The supervisor's own 5 GHz gate (scan for the network's 5 GHz access
+    /// point, then give the card back when it has none) already does this for a card with
+    /// StationOn24GHz off; this is the same rule in one testable place.
+    /// </summary>
+    public static NetMode EffectiveMode(NetMode requested, AdapterCapabilities caps, int wifiChannel) =>
+        requested == NetMode.Concurrent && !ConcurrentOnChannel(caps, wifiChannel)
+            ? NetMode.OnDemand
+            : EffectiveMode(requested, caps);
+
     /// <summary>Executable name under radio\ and arguments for launching a card's radio daemon.</summary>
     public sealed record RadioLaunch(string ExeName, IReadOnlyList<string> Args, bool? AwdlHe80Override);
 
@@ -281,7 +311,7 @@ public static class CardCatalog
         new("so", "Intel AX211 / AX411 (So, CNVi)", "8086", RadioBackendKind.Iwx, AdapterCapabilities.IntelDefault, IntelProviders),
         new("be200", "Intel BE200 (experimental)", "8086", RadioBackendKind.Iwx, Be200Caps, IntelProviders),
         new("rtl8852ce", "Realtek RTL8852CE", "10EC", RadioBackendKind.Devourer, RealtekCaps, ["Realtek"]),
-        new("rtl8852be", "Realtek RTL8852BE", "10EC", RadioBackendKind.Devourer, RealtekCaps, ["Realtek"]),
+        new("rtl8852be", "Realtek RTL8852BE", "10EC", RadioBackendKind.Devourer, Rtl8852BeCaps, ["Realtek"]),
         new("rtl8922ae", "Realtek RTL8922AE", "10EC", RadioBackendKind.Rtw89, Rtw89Caps, ["Realtek"]),
         new("mt7902", "MediaTek MT7902", "14C3", RadioBackendKind.Mt76, MediaTekCaps, MediaTekProviders),
         new("mt7925", "MediaTek MT7925", "14C3", RadioBackendKind.Mt76, Mt7925Caps, MediaTekProviders),
@@ -398,11 +428,24 @@ public static class CardCatalog
             Check(Classify(id) == beRtl, $"10EC:{dev} Classify and MatchActive disagree");
             Check(beRtl.VendorName == "Realtek" && beRtl.FamilyName == "RTL8852BE" && beRtl.Backend == RadioBackendKind.Devourer,
                   $"10EC:{dev} vendor/family/backend");
-            Check(!beRtl.Capabilities.SupportsConcurrentWifi && beRtl.Capabilities.MinBarBytes == 0x10000, $"10EC:{dev} capabilities");
-            Check(EffectiveMode(NetMode.Concurrent, beRtl.Capabilities) == NetMode.OnDemand, $"10EC:{dev} Concurrent not forced to OnDemand");
+            /* Concurrent is unlocked (rtlradio/), on 5 GHz only: the RTL8852CE stays on demand. */
+            Check(beRtl.Capabilities.SupportsConcurrentWifi && !beRtl.Capabilities.SupportsFastSend &&
+                  !beRtl.Capabilities.SupportsAggregate && !beRtl.Capabilities.SupportsKernelDriver &&
+                  !beRtl.Capabilities.StationOn24GHz && beRtl.Capabilities.MinBarBytes == 0x10000,
+                  $"10EC:{dev} capabilities");
+            Check(EffectiveMode(NetMode.Concurrent, beRtl.Capabilities) == NetMode.Concurrent, $"10EC:{dev} Concurrent not kept");
+            Check(EffectiveMode(NetMode.OnDemand, beRtl.Capabilities) == NetMode.OnDemand, $"10EC:{dev} OnDemand changed");
+            Check(EffectiveMode(NetMode.Concurrent, beRtl.Capabilities, 149) == NetMode.Concurrent, $"10EC:{dev} Concurrent on 5 GHz");
+            Check(EffectiveMode(NetMode.Concurrent, beRtl.Capabilities, 6) == NetMode.OnDemand, $"10EC:{dev} Concurrent on 2.4 GHz not on demand");
+            Check(ConcurrentOnChannel(beRtl.Capabilities, 44) && ConcurrentOnChannel(beRtl.Capabilities, 149) &&
+                  !ConcurrentOnChannel(beRtl.Capabilities, 1) && !ConcurrentOnChannel(beRtl.Capabilities, 14),
+                  $"10EC:{dev} 5 GHz-only Concurrent gate");
+            Check(RadioBackends.Get(beRtl.Backend).Supported(beRtl) == RadioOptions.HighThroughput,
+                  $"10EC:{dev} options (no data-plane acceleration: 8852B has no RX BA CAM)");
         }
-        Check(ManualProfile(@"PCI\VEN_10EC&DEV_B852", "rtl8852be") is { Backend: RadioBackendKind.Devourer, RadioFamily: null },
-              "manual rtl8852be profile");
+        var beManual = ManualProfile(@"PCI\VEN_10EC&DEV_B852", "rtl8852be");
+        Check(beManual is not null && beManual.Backend == RadioBackendKind.Devourer && beManual.RadioFamily == null &&
+              beManual.Capabilities == Rtl8852BeCaps, "manual rtl8852be profile");
 
         // Radio launch planning for Intel (Iwx) and Realtek (Devourer).
         static bool SameLaunch(RadioLaunch got, string exe, params string[] args) =>
@@ -489,6 +532,19 @@ public static class CardCatalog
             Check(SameLaunch(BuildRadioLaunch(r, 149, false, "", null, false, false),
                              "nekodrop-radio-rtl.exe", "149", "--width", "80"),
                   "Devourer ch 149 default launch args");
+        }
+        /* RTL8852BE (rtlradio/): Concurrent hands the radio its station config and nothing
+         * else; without one (exclusive, or on demand) the command line is the RTL8852CE's. */
+        var beLaunch = MatchActive("PCI\\VEN_10EC&DEV_B852&SUBSYS_54711A3B&REV_00\\4&1");
+        if (beLaunch is null) fail.Add("10EC:B852 is not active");
+        else
+        {
+            Check(SameLaunch(BuildRadioLaunch(beLaunch, 149, false, "JP", @"C:\run\sta.conf", true, true, true, true, highThroughput: true),
+                             "nekodrop-radio-rtl.exe", "149", "--width", "80", "--sta-config", @"C:\run\sta.conf"),
+                  "RTL8852BE Concurrent launch args");
+            Check(SameLaunch(BuildRadioLaunch(beLaunch, 6, false, "", null, false, false),
+                             "nekodrop-radio-rtl.exe", "6", "--width", "20"),
+                  "RTL8852BE exclusive launch args");
         }
 
         // Built-in Realtek RTL8922AE (10EC:8922): active, Rtw89 backend, forced to on demand, 1 MiB BAR.
@@ -654,9 +710,11 @@ public static class CardCatalog
                   "manual qu launch args");
         }
         var mr = ManualProfile("PCI\\VEN_10EC&DEV_C852", "rtl8852ce");
-        Check(mr is { Backend: RadioBackendKind.Devourer, RadioFamily: null }, "manual rtl8852ce profile");
+        Check(mr is not null && mr.Backend == RadioBackendKind.Devourer && mr.RadioFamily == null &&
+              mr.Capabilities == RealtekCaps, "manual rtl8852ce profile");
         var mrBe = ManualProfile("PCI\\VEN_10EC&DEV_B852", "rtl8852be");
-        Check(mrBe is { Backend: RadioBackendKind.Devourer, RadioFamily: null }, "manual rtl8852be profile");
+        Check(mrBe is not null && mrBe.Backend == RadioBackendKind.Devourer && mrBe.RadioFamily == null &&
+              mrBe.Capabilities == Rtl8852BeCaps, "manual rtl8852be profile");
         Check(MatchActive(@"PCI\VEN_10EC&DEV_B852&SUBSYS_54711A3B\4&1") is { Backend: RadioBackendKind.Devourer, FamilyName: "RTL8852BE" },
               "10EC:B852 is not active");
         Check(MatchActive(@"PCI\VEN_10EC&DEV_B85B&SUBSYS_88E3103C\4&1") is { Backend: RadioBackendKind.Devourer, FamilyName: "RTL8852BE" },
