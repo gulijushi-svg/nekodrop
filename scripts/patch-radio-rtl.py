@@ -343,3 +343,94 @@ else:
     htext = htext.replace(DEINIT_OLD, DEINIT_NEW).replace(COEX_OLD, COEX_NEW)
     hal.write_text(htext, encoding='utf-8')
     print('HalKestrel.cpp: kept on-die Bluetooth alive on RTL8852BE PCIe')
+
+# Allow passing active AWDL peer MAC to set_station_identity and re-arming BA CAM
+# across concurrent channel switches on RTL8852BE.
+PEER_ACK_MARKER = 'nekodrop (8852BE peer ACK + concurrent BA)'
+hal_h = pathlib.Path(sys.argv[1]) / 'upstream' / 'devourer' / 'src' / 'kestrel' / 'HalKestrel.h'
+hhtext = hal_h.read_text(encoding='utf-8')
+HAL_H_OLD = NL.join([
+    '  bool set_station_identity(const uint8_t own[6], const uint8_t bssid[6]);',
+    '  /* Back to `inject_sa` with no link, sniffer mode and the Bluetooth wait. */',
+    '  bool clear_station_identity(const uint8_t inject_sa[6]);',
+    '  /* After set_station_identity: names `peer` in the address CAM entry of',
+    '   * macid 0 and opens a BA CAM entry for its A-MPDUs on `tid`. */',
+    '  bool accept_block_ack(const uint8_t own[6], const uint8_t bssid[6],',
+    '                        const uint8_t peer[6], uint8_t tid, uint16_t ssn,',
+    '                        uint16_t buffer_size);',
+    '  bool end_block_ack();',
+])
+HAL_H_NEW = NL.join([
+    '  /* ' + PEER_ACK_MARKER + ' */',
+    '  bool set_station_identity(const uint8_t own[6], const uint8_t bssid[6],',
+    '                            const uint8_t *peer = nullptr);',
+    '  /* Back to `inject_sa` with no link, sniffer mode and the Bluetooth wait. */',
+    '  bool clear_station_identity(const uint8_t inject_sa[6]);',
+    '  /* After set_station_identity: names `peer` in the address CAM entry of',
+    '   * macid 0 and opens a BA CAM entry for its A-MPDUs on `tid`. */',
+    '  bool accept_block_ack(const uint8_t own[6], const uint8_t bssid[6],',
+    '                        const uint8_t peer[6], uint8_t tid, uint16_t ssn,',
+    '                        uint16_t buffer_size);',
+    '  bool set_block_ack_cam(uint8_t tid, uint16_t ssn, uint16_t buffer_size);',
+    '  bool end_block_ack();',
+])
+if PEER_ACK_MARKER in hhtext:
+    print('HalKestrel.h: peer ACK + concurrent BA already patched')
+else:
+    if hhtext.count(HAL_H_OLD) != 1:
+        sys.exit('HalKestrel.h: set_station_identity moved; update patch-radio-rtl.py')
+    hal_h.write_text(hhtext.replace(HAL_H_OLD, HAL_H_NEW), encoding='utf-8')
+    print('HalKestrel.h: added optional peer TMA + set_block_ack_cam')
+
+htext = hal.read_text(encoding='utf-8')
+HAL_CPP_OLD = NL.join([
+    'bool HalKestrel::set_station_identity(const uint8_t own[6],',
+    '                                      const uint8_t bssid[6]) {',
+    '  namespace r = kestrel::reg;',
+    '  /* A station answers on its primary 20 MHz: only then does the width of a',
+    '   * wider channel matter to the MAC. */',
+    '  if (_cur_width_mhz != 20)',
+    '    set_channel_mac(_cur_width_mhz);',
+    '  const bool ok = _fw.fw_upd_addr_cam(/*macid=*/0, own, r::MAC_AX_NET_TYPE_ADHOC,',
+    '                                      /*addr_cam_idx=*/0, /*bssid_cam_idx=*/0,',
+    '                                      bssid);',
+])
+HAL_CPP_NEW = NL.join([
+    '/* ' + PEER_ACK_MARKER + ' */',
+    'bool HalKestrel::set_station_identity(const uint8_t own[6],',
+    '                                      const uint8_t bssid[6],',
+    '                                      const uint8_t *peer) {',
+    '  namespace r = kestrel::reg;',
+    '  /* A station answers on its primary 20 MHz: only then does the width of a',
+    '   * wider channel matter to the MAC. */',
+    '  if (_cur_width_mhz != 20)',
+    '    set_channel_mac(_cur_width_mhz);',
+    '  const bool ok = _fw.fw_upd_addr_cam(/*macid=*/0, own, r::MAC_AX_NET_TYPE_ADHOC,',
+    '                                      /*addr_cam_idx=*/0, /*bssid_cam_idx=*/0,',
+    '                                      bssid, peer);',
+])
+BA_CPP_OLD = NL.join([
+    'bool HalKestrel::end_block_ack() {',
+    '  return _fw.fw_ba_cam(/*macid=*/0, 0, 0, 0, /*entry_idx=*/0, /*valid=*/false);',
+    '}',
+])
+BA_CPP_NEW = NL.join([
+    'bool HalKestrel::set_block_ack_cam(uint8_t tid, uint16_t ssn,',
+    '                                   uint16_t buffer_size) {',
+    '  return _fw.fw_ba_cam(/*macid=*/0, tid, ssn, buffer_size, /*entry_idx=*/0,',
+    '                       /*valid=*/true);',
+    '}',
+    '',
+    'bool HalKestrel::end_block_ack() {',
+    '  return _fw.fw_ba_cam(/*macid=*/0, 0, 0, 0, /*entry_idx=*/0, /*valid=*/false);',
+    '}',
+])
+if PEER_ACK_MARKER in htext:
+    print('HalKestrel.cpp: peer ACK + concurrent BA already patched')
+else:
+    for what, old in (('set_station_identity', HAL_CPP_OLD), ('end_block_ack', BA_CPP_OLD)):
+        if htext.count(old) != 1:
+            sys.exit(f'HalKestrel.cpp: {what} moved; update patch-radio-rtl.py')
+    htext = htext.replace(HAL_CPP_OLD, HAL_CPP_NEW).replace(BA_CPP_OLD, BA_CPP_NEW)
+    hal.write_text(htext, encoding='utf-8')
+    print('HalKestrel.cpp: wired peer TMA + set_block_ack_cam')

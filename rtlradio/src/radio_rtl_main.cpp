@@ -339,6 +339,8 @@ public:
     send(pipe);
   }
   bool active() const { return _active; }
+  uint8_t tid() const { return _tid; }
+  const Mac &peer() const { return _peer; }
 
   /* Takes a QoS data frame of the session if it belongs to it. */
   bool take(const uint8_t *frame, size_t len, const std::vector<uint8_t> &message, PipeServer &pipe) {
@@ -488,15 +490,24 @@ public:
 
   void report() {
     const RtlTxStats s = _hw.tx_stats();
+    if (s.tx_failed >= _last_hw_tx_failed) {
+      const uint64_t df = s.tx_failed - _last_hw_tx_failed;
+      if (_sta_dev && station_on_air() && _hw.current_channel() == _sta_dev->channel()) {
+        _wifi_tx_failed += df;
+      } else {
+        _awdl_tx_failed += df;
+      }
+      _last_hw_tx_failed = s.tx_failed;
+    }
     say("rx: %llu frames, %llu AWDL, %llu addressed to us (%llu%% repeats); tx: %llu sent, "
         "%llu acked, %llu failed, %llu refused; channel %u, %u MHz; moved %llu times",
         _rx, _rx_awdl, _rx_to_us, _rx_to_us ? _rx_to_us_retry * 100 / _rx_to_us : 0ull,
         s.tx_packets, s.tx_ok, s.tx_failed, _tx_refused, _hw.current_channel(),
         _hw.current_width_mhz(), _moves);
     say("awdl: group_rx=%llu fcs_err=%llu tx_unicast=%llu tx_mcast=%llu stale=%llu win_hold=%llu "
-        "mcast_hold=%llu hs_retry=%llu addba_declined=%llu",
+        "mcast_hold=%llu hs_retry=%llu addba_declined=%llu awdl_fail=%llu wifi_fail=%llu",
         _rx_group_data, s.rx_fcs_error, _tx_unicast, _tx_mcast, _tx_stale, _window_holds, _mcast_holds,
-        _tx_handshake_retry, _addba_declined);
+        _tx_handshake_retry, _addba_declined, _awdl_tx_failed, _wifi_tx_failed);
     if (_sta) {
       const RtlStation::Stats &st = _sta_dev->stats();
       say("wifi: %s, %llu packets in, %llu out; frames %llu sent, %llu acked, %llu failed; "
@@ -614,7 +625,7 @@ private:
         if (_peer_windows.size() < 32 || _peer_windows.count(src)) {
           auto &sched = _peer_windows[src];
           sched.note_frame(f, len, now);
-          if (sched.sampled == Clock::time_point{}) sched.inherit_sync(_master_sync);
+          sched.inherit_sync(_master_sync);
         }
       }
     }
@@ -639,8 +650,23 @@ private:
         _handshake_retries.erase(src);
         if (!trace_awdl_tcp("RX", f, len) && _non_tcp_rx_logged < 10) {
           ++_non_tcp_rx_logged;
-          say("awdl-rx non-tcp fc=%02x%02x len=%zu retry=%u", f[0], f[1], len,
-              (f[1] & 0x08) ? 1u : 0u);
+          const uint16_t fc = fc_of(f);
+          size_t hdr = (fc & 0x80u) ? ((fc & 0x8000u) ? 30u : 26u) : 24u;
+          size_t skip = 0, wrapped_len = 0, end = len;
+          if (hdr < len && awdl::unwrap_rfc1042_awdl(f + hdr, len - hdr, skip, wrapped_len)) {
+            hdr += skip;
+            end = hdr + wrapped_len;
+          }
+          uint16_t eth = 0;
+          uint8_t proto = 0;
+          if (end >= hdr + 16u) {
+            eth = static_cast<uint16_t>((static_cast<uint16_t>(f[hdr + 14]) << 8) | f[hdr + 15]);
+            if (eth == 0x86DDU && end >= hdr + 56u) {
+              proto = f[hdr + 16 + 6];
+            }
+          }
+          say("awdl-rx non-tcp fc=%02x%02x len=%zu retry=%u eth=%04x proto=%u", f[0], f[1], len,
+              (f[1] & 0x08) ? 1u : 0u, eth, proto);
         }
       }
     }
@@ -648,6 +674,11 @@ private:
     /* Block Ack action frames from an AWDL peer: the card keeps the session,
      * the daemon answers the handshake. */
     if (to_us && is_action(fc_of(f)) && len >= 24 + 3 && f[24] == 3) {
+      if (std::memcmp(f + 16, kAwdlBssid, 6) == 0) {
+        Mac src{};
+        std::memcpy(src.data(), f + 10, 6);
+        _peer_windows[src].note_data_rx(Clock::now(), (f[1] & 0x10) != 0);
+      }
       block_ack_action(item);
       return;
     }
@@ -738,6 +769,8 @@ private:
       _mcast_hold_since = {};
       _mcast_hold_off_until = {};
       _outgoing.close();
+      if (_rx_reorder.active()) _rx_reorder.stop(_pipe);
+      _hw.end_block_ack(Mac{}, 0);
       _hw.set_tx_ampdu(false);
     }
     while (!local.empty()) {
@@ -866,9 +899,13 @@ private:
     const auto it = _peer_windows.find(dst);
     if (it == _peer_windows.end()) return true;
     awdl::PeerTxWindow w = it->second;
-    if (w.sampled == Clock::time_point{}) w.inherit_sync(_master_sync);
+    w.inherit_sync(_master_sync);
+    if (w.last_data_rx != Clock::time_point{} && now >= w.last_data_rx &&
+        now - w.last_data_rx < std::chrono::milliseconds(45)) {
+      return true;
+    }
     if (!w.valid(now) || !w.has_channel(channel)) return true;
-    return w.can_send(now, channel, /*respect_doze=*/false);
+    return w.can_send(now, channel, /*respect_doze=*/true);
   }
 
   bool can_send_unicast_data(const ClientMsg &message, Clock::time_point now) {
@@ -889,7 +926,7 @@ private:
       ++_window_holds;
       return false;
     }
-    if (now - _hold_since >= std::chrono::milliseconds(540)) {
+    if (now - _hold_since >= std::chrono::milliseconds(560)) {
       _hold_since = {};
       _hold_off_until = now + std::chrono::milliseconds(25);
       return true;
@@ -902,10 +939,10 @@ private:
     bool any_known = false;
     for (const auto &kv : _peer_windows) {
       awdl::PeerTxWindow w = kv.second;
-      if (w.sampled == Clock::time_point{}) w.inherit_sync(_master_sync);
+      w.inherit_sync(_master_sync);
       if (!w.valid(now) || !w.has_channel(channel)) continue;
       any_known = true;
-      if (w.can_send(now, channel, /*respect_doze=*/false)) {
+      if (w.can_send(now, channel, /*respect_doze=*/true)) {
         _mcast_hold_since = {};
         return true;
       }
@@ -920,7 +957,7 @@ private:
       ++_mcast_holds;
       return false;
     }
-    if (now - _mcast_hold_since >= std::chrono::milliseconds(540)) {
+    if (now - _mcast_hold_since >= std::chrono::milliseconds(560)) {
       _mcast_hold_since = {};
       _mcast_hold_off_until = now + std::chrono::milliseconds(25);
       return true;
@@ -996,7 +1033,7 @@ private:
             it = _handshake_retries.erase(it);
             continue;
           }
-          r.retry_after = now + std::chrono::milliseconds(50);
+          r.retry_after = now + std::chrono::milliseconds(25);
         }
       }
       ++it;
@@ -1034,7 +1071,7 @@ private:
             std::memcpy(dst.data(), f + 4, 6);
             _handshake_retries[dst] = HandshakeRetry{
                 message.payload, rt, now + std::chrono::milliseconds(1200),
-                now + std::chrono::milliseconds(35), 2};
+                now + std::chrono::milliseconds(16), 3};
           }
         }
       }
@@ -1107,7 +1144,10 @@ private:
                                                 kAwdlBssid[3], kAwdlBssid[4], kAwdlBssid[5]};
     if (const auto request = block_ack::parse_request(frame, _own)) {
       const uint16_t window = block_ack::granted_frames(*request);
-      if (!_opt.block_ack || !_hw.accept_block_ack(request->peer, request->tid, request->start_sequence, window)) {
+      const bool busy_other_tid =
+          _rx_reorder.active() && _rx_reorder.peer() == request->peer && _rx_reorder.tid() != request->tid;
+      if (!_opt.block_ack || busy_other_tid ||
+          !_hw.accept_block_ack(request->peer, request->tid, request->start_sequence, window)) {
         const auto decline = decline_addba_response(*request, _own, bssid);
         send_radiotap(decline.data(), decline.size());
         if (++_addba_declined <= 5) {
@@ -1168,6 +1208,41 @@ private:
     return _hw.is_8852b() && station_on_air() && _sta_dev->channel() != channel;
   }
 
+  unsigned schedule_entry_at(Clock::time_point probe, uint64_t probe_us) const {
+    if (_master_sync.sampled != Clock::time_point{} && probe >= _master_sync.sampled &&
+        probe - _master_sync.sampled < std::chrono::seconds(5)) {
+      const auto period = _master_sync.eaw_period.count() > 0 ? _master_sync.eaw_period
+                                                              : std::chrono::microseconds(64 * 1024);
+      const auto elapsed = probe - _master_sync.sampled + (period - _master_sync.remaining);
+      return static_cast<unsigned>((_master_sync.slot + elapsed / period) % 16);
+    }
+    return _aw.entry(probe_us);
+  }
+
+  bool peer_active_on_awdl(Clock::time_point now, Clock::time_point probe) const {
+    const uint64_t t = now_us();
+    if (!_last_awdl_data_us || t - _last_awdl_data_us >= awdl_plan::kDataHoldUS) {
+      return false;
+    }
+    for (const auto &kv : _peer_windows) {
+      awdl::PeerTxWindow w = kv.second;
+      if (w.last_data_rx != Clock::time_point{} && now >= w.last_data_rx &&
+          now - w.last_data_rx < std::chrono::milliseconds(45)) {
+        return true;
+      }
+      w.inherit_sync(_master_sync);
+      if (!w.valid(now) || w.present_entries(channel) > 4) continue;
+      const auto period = w.eaw_period.count() > 0 ? w.eaw_period
+                                                   : std::chrono::microseconds(64 * 1024);
+      const auto elapsed = probe - w.sampled + (period - w.remaining);
+      const unsigned idx = static_cast<unsigned>((w.slot + elapsed / period) % 16);
+      if (w.channels[idx] == channel) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /* ---- The channel scheduler: AWDL and the 5 GHz station time-share ---- */
 
   unsigned schedule() {
@@ -1213,7 +1288,9 @@ private:
         plan(t, s);
         const bool on_router = (_hw.current_channel() == s);
         const uint64_t lookahead_us = _hw.is_8852b() ? (on_router ? 24000 : 16000) : 2000;
-        if (_away[_aw.entry(t + lookahead_us)]) {
+        const auto now = Clock::now();
+        const auto probe = now + std::chrono::microseconds(lookahead_us);
+        if (_away[schedule_entry_at(probe, t + lookahead_us)] && !peer_active_on_awdl(now, probe)) {
           want = s;
           want_width = _sta_dev->width();
         }
@@ -1275,6 +1352,13 @@ private:
     }
     _ps_asked = false;
     if (_sta_dev) _sta_dev->on_channel(false);
+    const uint64_t f_now = _hw.tx_stats().tx_failed;
+    if (f_now >= _last_hw_tx_failed) {
+      const uint64_t df = f_now - _last_hw_tx_failed;
+      if (at_router) _wifi_tx_failed += df;
+      else _awdl_tx_failed += df;
+      _last_hw_tx_failed = f_now;
+    }
     const auto t0 = Clock::now();
     const bool ok = _hw.set_channel(want, want_width);
     const auto move_end = Clock::now();
@@ -1488,6 +1572,7 @@ private:
   uint64_t _tx = 0, _tx_refused = 0, _tx_stale = 0;
   uint64_t _tx_unicast = 0, _tx_mcast = 0, _window_holds = 0, _mcast_holds = 0;
   uint64_t _tx_handshake_retry = 0, _addba_declined = 0;
+  uint64_t _awdl_tx_failed = 0, _wifi_tx_failed = 0, _last_hw_tx_failed = 0;
   unsigned _tcp_trace_count = 0, _non_tcp_rx_logged = 0;
   uint64_t _moves = 0, _move_us = 0, _last_move_us = 0;
   Clock::time_point _last_move_at{};
