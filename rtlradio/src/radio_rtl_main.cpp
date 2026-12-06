@@ -173,17 +173,12 @@ constexpr uint16_t kRejoinRequest = 0x102; /* "rejoin" on stdin */
 /* While AirDrop moves no data, Wi-Fi gets 12 of the 16 entries: AWDL keeps
  * the first four (a quarter second in every second) to be found. */
 constexpr uint8_t kNoPeerAway[16] = {0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
-/* Overlapping blind-discovery masks when no peer is synced yet: rotating every
- * 2 s covers all 8 half-superframe phases so a sparse peer never stays locked
- * in the off-channel gap. */
-constexpr uint8_t kIdleScanAway[3][16] = {
-    {0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
-    {1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1},
-    {1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1},
-};
-constexpr uint8_t kPanelScanAway[2][16] = {
-    {0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
-    {1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1},
+/* Complementary 8+8 blind-discovery masks when no peer is synced yet (or
+ * before awdld's counter is in step with the peer): swapping every 2 s covers
+ * all 16 slots so no sparse peer schedule can stay locked in the off-channel gap. */
+constexpr uint8_t kBlindScanAway[2][16] = {
+    {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1},
+    {1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0},
 };
 
 uint16_t fc_of(const uint8_t *f) { return static_cast<uint16_t>(f[0] | f[1] << 8); }
@@ -517,9 +512,9 @@ public:
         s.tx_packets, s.tx_ok, s.tx_failed, _tx_refused, _hw.current_channel(),
         _hw.current_width_mhz(), _moves);
     say("awdl: group_rx=%llu fcs_err=%llu awdl_ch_rx=%llu tx_unicast=%llu tx_mcast=%llu stale=%llu win_hold=%llu "
-        "mcast_hold=%llu hs_retry=%llu addba_declined=%llu awdl_fail=%llu wifi_fail=%llu",
+        "mcast_hold=%llu hs_retry=%llu addba_declined=%llu awdl_fail=%llu wifi_fail=%llu sync=%u",
         _rx_group_data, s.rx_fcs_error, _rx_on_awdl_ch, _tx_unicast, _tx_mcast, _tx_stale, _window_holds, _mcast_holds,
-        _tx_handshake_retry, _addba_declined, _awdl_tx_failed, _wifi_tx_failed);
+        _tx_handshake_retry, _addba_declined, _awdl_tx_failed, _wifi_tx_failed, _awdld_in_step ? 1u : 0u);
     if (_sta) {
       const RtlStation::Stats &st = _sta_dev->stats();
       say("wifi: %s, %llu packets in, %llu out; frames %llu sent, %llu acked, %llu failed; "
@@ -776,6 +771,7 @@ private:
       _handshake_retries.clear();
       _peer_windows.clear();
       _master_sync = {};
+      _awdld_in_step = false;
       _tcp_acks.clear();
       _hold_since = {};
       _hold_off_until = {};
@@ -815,6 +811,9 @@ private:
         const uint64_t at = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(message.at.time_since_epoch()).count());
         _aw.note(at, counter, period);
+        const auto now = Clock::now();
+        _awdld_in_step = has_fresh_master_sync(now) &&
+                         awdl_plan::in_step(static_cast<int>(counter), master_eaw_at(now));
       }
     }
 
@@ -879,6 +878,7 @@ private:
       _identity_valid = false;
       _handshake_retries.clear();
       _peer_windows.clear();
+      _awdld_in_step = false;
       _tcp_acks.clear();
       _hold_since = {};
       _hold_off_until = {};
@@ -901,9 +901,16 @@ private:
     if (!awdl::parse_awdl_tcp(f, len, tcp)) return false;
     if (_tcp_trace_count < 80) {
       ++_tcp_trace_count;
-      say("awdl-tcp %s ports=%u>%u flags=%02x seq=%u ack=%u bytes=%u retry=%u len=%zu",
+      const auto now = Clock::now();
+      const int64_t arr_ms = (_arrived_awdl_at != Clock::time_point{} && now >= _arrived_awdl_at)
+                                 ? std::chrono::duration_cast<std::chrono::milliseconds>(now - _arrived_awdl_at).count()
+                                 : -1;
+      const int64_t pos_ms = master_eaw_pos_ms(now);
+      say("awdl-tcp %s ports=%u>%u flags=%02x seq=%u ack=%u bytes=%u retry=%u len=%zu arr=%lldms pos=%lldms sync=%u",
           dir, tcp.source, tcp.destination, tcp.flags, tcp.sequence, tcp.acknowledgment,
-          tcp.payload_bytes, (f[1] & 0x08) ? 1u : 0u, len);
+          tcp.payload_bytes, (f[1] & 0x08) ? 1u : 0u, len,
+          static_cast<long long>(arr_ms), static_cast<long long>(pos_ms),
+          _awdld_in_step ? 1u : 0u);
     }
     return true;
   }
@@ -939,7 +946,7 @@ private:
       ++_window_holds;
       return false;
     }
-    if (now - _hold_since >= std::chrono::milliseconds(560)) {
+    if (now - _hold_since >= std::chrono::milliseconds(1100)) {
       _hold_since = {};
       _hold_off_until = now + std::chrono::milliseconds(25);
       return true;
@@ -970,7 +977,7 @@ private:
       ++_mcast_holds;
       return false;
     }
-    if (now - _mcast_hold_since >= std::chrono::milliseconds(560)) {
+    if (now - _mcast_hold_since >= std::chrono::milliseconds(1100)) {
       _mcast_hold_since = {};
       _mcast_hold_off_until = now + std::chrono::milliseconds(25);
       return true;
@@ -1103,7 +1110,9 @@ private:
     const size_t len = payload.size() - rt;
 
     if (is_awdl(f, len)) {
-      if (_timeshare && station_on_air() && has_fresh_master_sync(Clock::now())) {
+      const auto now = Clock::now();
+      if (_timeshare && station_on_air() && has_fresh_master_sync(now) &&
+          awdl_plan::in_step(awdl_plan::frame_aw_counter(f, len), master_eaw_at(now))) {
         _rewritten.assign(f, f + len);
         if (awdl_plan::rewrite_frame(_rewritten.data(), len, _away, _sta_dev->channel())) {
           std::vector<uint8_t> out(payload.begin(), payload.begin() + rt);
@@ -1226,12 +1235,24 @@ private:
            now - _master_sync.sampled < std::chrono::seconds(5);
   }
 
+  uint32_t master_eaw_at(Clock::time_point now) const {
+    const auto period = _master_sync.eaw_period.count() > 0 ? _master_sync.eaw_period
+                                                            : std::chrono::microseconds(64 * 1024);
+    const auto elapsed = now - _master_sync.sampled + (period - _master_sync.remaining);
+    return static_cast<uint32_t>((_master_sync.slot + elapsed / period) & 15u);
+  }
+
+  int64_t master_eaw_pos_ms(Clock::time_point now) const {
+    if (!has_fresh_master_sync(now)) return -1;
+    const auto period = _master_sync.eaw_period.count() > 0 ? _master_sync.eaw_period
+                                                            : std::chrono::microseconds(64 * 1024);
+    const auto elapsed = now - _master_sync.sampled + (period - _master_sync.remaining);
+    return std::chrono::duration_cast<std::chrono::milliseconds>(elapsed % period).count();
+  }
+
   unsigned schedule_entry_at(Clock::time_point probe, uint64_t probe_us) const {
-    if (has_fresh_master_sync(probe)) {
-      const auto period = _master_sync.eaw_period.count() > 0 ? _master_sync.eaw_period
-                                                              : std::chrono::microseconds(64 * 1024);
-      const auto elapsed = probe - _master_sync.sampled + (period - _master_sync.remaining);
-      return static_cast<unsigned>((_master_sync.slot + elapsed / period) % 16);
+    if (has_fresh_master_sync(probe) && _awdld_in_step) {
+      return master_eaw_at(probe);
     }
     return _aw.entry(probe_us);
   }
@@ -1326,12 +1347,10 @@ private:
     uint8_t away[16];
     if (!moving || !awdl_plan::plan_entries(true, station_channel, _sta_dev->width(), channel, true,
                                             _meter.cls, away)) {
-      if (has_fresh_master_sync(Clock::now())) {
+      if (has_fresh_master_sync(Clock::now()) && _awdld_in_step) {
         std::memcpy(away, kNoPeerAway, 16);
-      } else if (g_panel_open.load(std::memory_order_relaxed)) {
-        std::memcpy(away, kPanelScanAway[(t / 2000000ULL) % 2u], 16);
       } else {
-        std::memcpy(away, kIdleScanAway[(t / 2000000ULL) % 3u], 16);
+        std::memcpy(away, kBlindScanAway[(t / 2000000ULL) % 2u], 16);
       }
     }
     if (std::memcmp(away, _away, 16) != 0) {
@@ -1390,6 +1409,7 @@ private:
     const auto t0 = Clock::now();
     const bool ok = _hw.set_channel(want, want_width);
     const auto move_end = Clock::now();
+    if (want == channel) _arrived_awdl_at = move_end;
     const uint64_t move_us = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(move_end - t0).count());
     _moves++;
@@ -1569,8 +1589,9 @@ private:
   uint8_t _away[16] = {};
   uint8_t _away_router_count = 0xFF;
   bool _away_moving = false;
+  bool _awdld_in_step = false;
   bool _timeshare = false, _ps_asked = false;
-  Clock::time_point _ps_at{}, _running_since{};
+  Clock::time_point _ps_at{}, _running_since{}, _arrived_awdl_at{};
 
   awdl::SyncAnchor _master_sync{};
   std::map<Mac, awdl::PeerTxWindow> _peer_windows;

@@ -57,25 +57,6 @@
 namespace rtlradio {
 namespace {
 
-constexpr uint8_t kAwdlBssid[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
-
-uint64_t pack_mac(const uint8_t *mac) {
-    uint64_t v = 0;
-    for (int i = 0; i < 6; ++i) {
-        v = (v << 8) | static_cast<uint64_t>(mac[i]);
-    }
-    return v;
-}
-
-std::array<uint8_t, 6> unpack_mac(uint64_t v) {
-    std::array<uint8_t, 6> mac{};
-    for (int i = 5; i >= 0; --i) {
-        mac[static_cast<size_t>(i)] = static_cast<uint8_t>(v & 0xFFu);
-        v >>= 8;
-    }
-    return mac;
-}
-
 ChannelWidth_t to_channel_width(uint8_t width_mhz) {
     switch (width_mhz) {
     case 40:
@@ -209,7 +190,6 @@ public:
         _active_mode = RtlIdentityMode::Monitor;
         _hw_own = {};
         _hw_bssid = {};
-        _hw_peer = {};
         _hw_mac_channel = 44;
         _hw_mac_width_mhz = 20;
         _initial_channel_tuned = false;
@@ -218,22 +198,12 @@ public:
         _sta_slot = {};
         _have_learned_awdl_own = false;
         _have_learned_sta_own = false;
-        _have_learned_awdl_peer = false;
         _learned_awdl_own = {};
         _learned_sta_own = {};
-        _learned_awdl_peer = {};
-        _awdl_own_packed.store(0, std::memory_order_relaxed);
-        _rx_awdl_peer_packed.store(0, std::memory_order_relaxed);
 
         _ba_active = false;
-        _ba_hw_armed = false;
         _ba_peer = {};
         _ba_tid = 0;
-        _ba_win = 64;
-        _ba_active_atomic.store(false, std::memory_order_relaxed);
-        _ba_tid_atomic.store(0, std::memory_order_relaxed);
-        _ba_peer_packed.store(0, std::memory_order_relaxed);
-        _ba_next_ssn.store(0, std::memory_order_relaxed);
 
         _tx_packets.store(0, std::memory_order_relaxed);
         _tx_submit_failed.store(0, std::memory_order_relaxed);
@@ -275,17 +245,11 @@ public:
 
         if (_radio) {
             _radio->ClearAmpduMode();
-            if (_ba_hw_armed && _kestrel) {
-                (void)_kestrel->hal().end_block_ack();
-                _ba_hw_armed = false;
+            if (!_is_8852b.load(std::memory_order_relaxed) && _ba_active) {
+                _radio->EndBlockAck();
             }
-            _ba_active = false;
-            _ba_active_atomic.store(false, std::memory_order_release);
             if (_hw_identity_armed) {
                 (void)_radio->ClearStationIdentity();
-                if (_kestrel) {
-                    (void)_kestrel->hal().clear_station_identity(_hw_mac.data());
-                }
             }
             // Triggers RtlKestrelDevice::pcie_quiesce() -> HalKestrel::pcie_deinit(),
             // which executes the 8852BE BT-Coex release sequence before stopping DMA.
@@ -302,18 +266,9 @@ public:
 
         _hw_identity_armed = false;
         _active_mode = RtlIdentityMode::Monitor;
-        _hw_own = {};
-        _hw_bssid = {};
-        _hw_peer = {};
         _awdl_slot = {};
         _sta_slot = {};
-        _have_learned_awdl_peer = false;
-        _learned_awdl_peer = {};
-        _awdl_own_packed.store(0, std::memory_order_relaxed);
-        _rx_awdl_peer_packed.store(0, std::memory_order_relaxed);
         _ba_active = false;
-        _ba_hw_armed = false;
-        _ba_active_atomic.store(false, std::memory_order_relaxed);
         _initial_channel_tuned = false;
         _open.store(false, std::memory_order_release);
     }
@@ -359,42 +314,6 @@ public:
                 }
                 if (len == 0 || packet.Data.data() == nullptr) {
                     return;
-                }
-
-                if (!packet.RxAtrib.crc_err && len >= 20) {
-                    const uint8_t *rx_bytes = packet.Data.data();
-                    if (_ba_active_atomic.load(std::memory_order_acquire)) {
-                        const uint8_t tid = _ba_tid_atomic.load(std::memory_order_relaxed);
-                        const uint64_t ba_peer = _ba_peer_packed.load(std::memory_order_relaxed);
-                        if (rx_bytes[0] == 0x84 &&
-                            ((rx_bytes[17] >> 4) & 0x0Fu) == tid &&
-                            pack_mac(rx_bytes + 10) == ba_peer) {
-                            const uint16_t bar_ssn = static_cast<uint16_t>(
-                                (static_cast<uint16_t>(rx_bytes[18]) |
-                                 (static_cast<uint16_t>(rx_bytes[19]) << 8)) >> 4);
-                            _ba_next_ssn.store(bar_ssn, std::memory_order_release);
-                        } else if (len >= 26 &&
-                                   rx_bytes[0] == 0x88 &&
-                                   (rx_bytes[24] & 0x0Fu) == tid &&
-                                   pack_mac(rx_bytes + 10) == ba_peer) {
-                            const uint16_t seq = static_cast<uint16_t>(
-                                (static_cast<uint16_t>(rx_bytes[22]) |
-                                 (static_cast<uint16_t>(rx_bytes[23]) << 8)) >> 4);
-                            const uint16_t cur = _ba_next_ssn.load(std::memory_order_relaxed);
-                            if (((seq - cur) & 0x0FFFu) < 2048u) {
-                                _ba_next_ssn.store(static_cast<uint16_t>((seq + 1u) & 0x0FFFu),
-                                                   std::memory_order_release);
-                            }
-                        }
-                    }
-                    if (len >= 24 &&
-                        std::memcmp(rx_bytes + 16, kAwdlBssid, 6) == 0 &&
-                        (rx_bytes[10] & 0x01u) == 0) {
-                        const uint64_t src = pack_mac(rx_bytes + 10);
-                        if (src != 0 && src != _awdl_own_packed.load(std::memory_order_relaxed)) {
-                            _rx_awdl_peer_packed.store(src, std::memory_order_relaxed);
-                        }
-                    }
                 }
 
                 uint64_t ts_us = 0;
@@ -541,14 +460,6 @@ public:
 
         IdentitySlot &cleared = (mode == RtlIdentityMode::Awdl) ? _awdl_slot : _sta_slot;
         cleared.active = false;
-        if (mode == RtlIdentityMode::Awdl) {
-            if (_ba_hw_armed && _kestrel) {
-                (void)_kestrel->hal().end_block_ack();
-                _ba_hw_armed = false;
-            }
-            _ba_active = false;
-            _ba_active_atomic.store(false, std::memory_order_release);
-        }
 
         if (_active_mode != mode) {
             return true;
@@ -607,7 +518,6 @@ public:
         }
 
         maybe_learn_own_mac_locked(RtlIdentityMode::Awdl, radiotap_frame + rlen, len - rlen);
-        maybe_learn_awdl_peer_locked(radiotap_frame + rlen, len - rlen);
 
         _tx_packets.fetch_add(1, std::memory_order_relaxed);
         if (!_radio->send_packet(radiotap_frame, len)) {
@@ -663,37 +573,21 @@ public:
                           uint16_t ssn,
                           uint16_t win_size) override {
         std::lock_guard<std::mutex> hw_lk(_hw_mu);
-        if (!_open.load(std::memory_order_acquire) || !_radio || !_kestrel) {
+        if (!_open.load(std::memory_order_acquire) || !_radio) {
+            return false;
+        }
+        // KestrelFw::fw_ba_cam() is 8852C-only; 8852BE must safely return false.
+        if (_is_8852b.load(std::memory_order_relaxed)) {
             return false;
         }
         const uint16_t buf_sz = win_size ? win_size : 64u;
-        const std::array<uint8_t, 6> own =
-            _awdl_slot.active ? _awdl_slot.own
-                              : (_have_learned_awdl_own ? _learned_awdl_own : _hw_mac);
-        const std::array<uint8_t, 6> bssid =
-            _awdl_slot.active ? _awdl_slot.bssid
-                              : std::array<uint8_t, 6>{0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
-        const bool id_ok = _kestrel->hal().set_station_identity(own.data(), bssid.data(), peer.data());
-        const bool ba_ok = id_ok && _kestrel->hal().set_block_ack_cam(tid, ssn, buf_sz);
-        if (ba_ok) {
+        const bool ok = _radio->AcceptBlockAck(devourer::MacAddr{peer}, tid, ssn, buf_sz);
+        if (ok) {
             _ba_active = true;
-            _ba_hw_armed = true;
             _ba_peer = peer;
             _ba_tid = tid;
-            _ba_win = buf_sz;
-            _ba_peer_packed.store(pack_mac(peer.data()), std::memory_order_relaxed);
-            _ba_tid_atomic.store(tid, std::memory_order_relaxed);
-            _ba_next_ssn.store(static_cast<uint16_t>(ssn & 0x0FFFu), std::memory_order_release);
-            _ba_active_atomic.store(true, std::memory_order_release);
-            _learned_awdl_peer = peer;
-            _have_learned_awdl_peer = true;
-            _hw_identity_armed = true;
-            _active_mode = RtlIdentityMode::Awdl;
-            _hw_own = own;
-            _hw_bssid = bssid;
-            _hw_peer = peer;
         }
-        return ba_ok;
+        return ok;
     }
 
     void end_block_ack(const std::array<uint8_t, 6> &peer, uint8_t tid) override {
@@ -701,13 +595,12 @@ public:
         if (!_open.load(std::memory_order_acquire) || !_radio) {
             return;
         }
+        if (_is_8852b.load(std::memory_order_relaxed)) {
+            return;
+        }
         if (_ba_active && (detail::is_zero_mac(peer) || (peer == _ba_peer && tid == _ba_tid))) {
-            if (_ba_hw_armed && _kestrel) {
-                (void)_kestrel->hal().end_block_ack();
-                _ba_hw_armed = false;
-            }
+            _radio->EndBlockAck();
             _ba_active = false;
-            _ba_active_atomic.store(false, std::memory_order_release);
         }
     }
 
@@ -768,26 +661,6 @@ private:
         }
     }
 
-    std::array<uint8_t, 6> effective_awdl_peer_locked() {
-        if (_ba_active) {
-            return _ba_peer;
-        }
-        if (_have_learned_awdl_peer) {
-            return _learned_awdl_peer;
-        }
-        const uint64_t rx_packed = _rx_awdl_peer_packed.load(std::memory_order_relaxed);
-        if (rx_packed != 0) {
-            const std::array<uint8_t, 6> rx_peer = unpack_mac(rx_packed);
-            if (detail::is_valid_unicast_mac(rx_peer) &&
-                (!_have_learned_awdl_own || rx_peer != _learned_awdl_own)) {
-                _learned_awdl_peer = rx_peer;
-                _have_learned_awdl_peer = true;
-                return rx_peer;
-            }
-        }
-        return {};
-    }
-
     bool apply_identity_locked(RtlIdentityMode mode,
                                const std::array<uint8_t, 6> &own,
                                const std::array<uint8_t, 6> &bssid) {
@@ -795,38 +668,19 @@ private:
 
         const uint8_t ch = _current_channel.load(std::memory_order_relaxed);
         const uint8_t w = _current_width_mhz.load(std::memory_order_relaxed);
-        const std::array<uint8_t, 6> peer =
-            (mode == RtlIdentityMode::Awdl) ? effective_awdl_peer_locked() : std::array<uint8_t, 6>{};
-        const bool want_ba_hw = (mode == RtlIdentityMode::Awdl) && _ba_active;
-
         if (_hw_identity_armed && _active_mode == mode && _hw_own == own && _hw_bssid == bssid &&
-            _hw_peer == peer && _ba_hw_armed == want_ba_hw &&
             _hw_mac_channel == ch && _hw_mac_width_mhz == w) {
             return true;
         }
 
-        if (_ba_hw_armed && !want_ba_hw && _kestrel) {
-            (void)_kestrel->hal().end_block_ack();
-            _ba_hw_armed = false;
+        if (!_is_8852b.load(std::memory_order_relaxed) && _ba_active &&
+            (_active_mode != mode || _hw_bssid != bssid)) {
+            _radio->EndBlockAck();
+            _ba_active = false;
         }
 
-        const bool use_peer_tma = (mode == RtlIdentityMode::Awdl) && !detail::is_zero_mac(peer) && _kestrel != nullptr;
-        const bool ok = use_peer_tma
-                            ? _kestrel->hal().set_station_identity(own.data(), bssid.data(), peer.data())
-                            : _radio->SetStationIdentity(devourer::MacAddr{own}, devourer::MacAddr{bssid});
-        if (!ok) {
+        if (!_radio->SetStationIdentity(devourer::MacAddr{own}, devourer::MacAddr{bssid})) {
             return false;
-        }
-
-        if (use_peer_tma && peer != _hw_peer && _logger) {
-            _logger->warn("rtl_hw: AWDL ADDR_CAM peer tma={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-                          peer[0], peer[1], peer[2], peer[3], peer[4], peer[5]);
-        }
-
-        if (want_ba_hw && !_ba_hw_armed && _kestrel) {
-            if (_kestrel->hal().set_block_ack_cam(_ba_tid, _ba_next_ssn.load(std::memory_order_acquire), _ba_win)) {
-                _ba_hw_armed = true;
-            }
         }
 
         if (w == 20 && _hw_mac_width_mhz != 20) {
@@ -840,28 +694,21 @@ private:
         _active_mode = mode;
         _hw_own = own;
         _hw_bssid = bssid;
-        _hw_peer = peer;
         return true;
     }
 
     bool disarm_identity_locked() {
         if (!_radio) return false;
-        if (_ba_hw_armed && _kestrel) {
-            (void)_kestrel->hal().end_block_ack();
-            _ba_hw_armed = false;
+        if (!_is_8852b.load(std::memory_order_relaxed) && _ba_active) {
+            _radio->EndBlockAck();
+            _ba_active = false;
         }
-        _ba_active = false;
-        _ba_active_atomic.store(false, std::memory_order_release);
         bool ok = true;
         if (_hw_identity_armed) {
             ok = _radio->ClearStationIdentity();
-            if (_kestrel) {
-                ok = _kestrel->hal().clear_station_identity(_hw_mac.data()) && ok;
-            }
             _hw_identity_armed = false;
             _hw_own = {};
             _hw_bssid = {};
-            _hw_peer = {};
             const uint8_t ch = _current_channel.load(std::memory_order_relaxed);
             _hw_mac_channel = ch;
             _hw_mac_width_mhz = 20;
@@ -884,7 +731,6 @@ private:
         } else if (hint_mode == RtlIdentityMode::Awdl) {
             _learned_awdl_own = ta;
             _have_learned_awdl_own = true;
-            _awdl_own_packed.store(pack_mac(ta.data()), std::memory_order_relaxed);
         }
 
         if (_active_mode == hint_mode && _hw_identity_armed && ta != _hw_own && ta != _hw_bssid) {
@@ -893,26 +739,6 @@ private:
                 slot.own = ta;
                 (void)apply_identity_locked(hint_mode, ta, slot.bssid);
             }
-        }
-    }
-
-    void maybe_learn_awdl_peer_locked(const uint8_t *mpdu, size_t mpdu_len) {
-        if (mpdu == nullptr || mpdu_len < 24 ||
-            std::memcmp(mpdu + 16, kAwdlBssid, 6) != 0 ||
-            (mpdu[4] & 0x01u) != 0) {
-            return;
-        }
-        std::array<uint8_t, 6> ra{};
-        std::memcpy(ra.data(), mpdu + 4, 6);
-        if (!detail::is_valid_unicast_mac(ra) ||
-            (_have_learned_awdl_own && ra == _learned_awdl_own)) {
-            return;
-        }
-        _learned_awdl_peer = ra;
-        _have_learned_awdl_peer = true;
-        if (_active_mode == RtlIdentityMode::Awdl && _hw_identity_armed &&
-            _awdl_slot.active && _hw_peer != ra) {
-            (void)apply_identity_locked(RtlIdentityMode::Awdl, _awdl_slot.own, _awdl_slot.bssid);
         }
     }
 
@@ -939,7 +765,6 @@ private:
     RtlIdentityMode _active_mode = RtlIdentityMode::Monitor;
     std::array<uint8_t, 6> _hw_own{};
     std::array<uint8_t, 6> _hw_bssid{};
-    std::array<uint8_t, 6> _hw_peer{};
     uint8_t _hw_mac_channel = 44;
     uint8_t _hw_mac_width_mhz = 20;
 
@@ -954,22 +779,12 @@ private:
 
     bool _have_learned_awdl_own = false;
     bool _have_learned_sta_own = false;
-    bool _have_learned_awdl_peer = false;
     std::array<uint8_t, 6> _learned_awdl_own{};
     std::array<uint8_t, 6> _learned_sta_own{};
-    std::array<uint8_t, 6> _learned_awdl_peer{};
-    std::atomic<uint64_t> _awdl_own_packed{0};
-    std::atomic<uint64_t> _rx_awdl_peer_packed{0};
 
     bool _ba_active = false;
-    bool _ba_hw_armed = false;
     std::array<uint8_t, 6> _ba_peer{};
     uint8_t _ba_tid = 0;
-    uint16_t _ba_win = 64;
-    std::atomic<bool> _ba_active_atomic{false};
-    std::atomic<uint8_t> _ba_tid_atomic{0};
-    std::atomic<uint64_t> _ba_peer_packed{0};
-    std::atomic<uint16_t> _ba_next_ssn{0};
 
     std::vector<uint8_t> _tx_scratch;
     detail::MonotonicTsf32 _tsf_ext;
