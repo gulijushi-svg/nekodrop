@@ -173,6 +173,18 @@ constexpr uint16_t kRejoinRequest = 0x102; /* "rejoin" on stdin */
 /* While AirDrop moves no data, Wi-Fi gets 12 of the 16 entries: AWDL keeps
  * the first four (a quarter second in every second) to be found. */
 constexpr uint8_t kNoPeerAway[16] = {0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+/* Overlapping blind-discovery masks when no peer is synced yet: rotating every
+ * 2 s covers all 8 half-superframe phases so a sparse peer never stays locked
+ * in the off-channel gap. */
+constexpr uint8_t kIdleScanAway[3][16] = {
+    {0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
+    {1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1},
+    {1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1},
+};
+constexpr uint8_t kPanelScanAway[2][16] = {
+    {0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
+    {1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1},
+};
 
 uint16_t fc_of(const uint8_t *f) { return static_cast<uint16_t>(f[0] | f[1] << 8); }
 bool is_data(uint16_t fc) { return ((fc >> 2) & 3) == 2; }
@@ -504,9 +516,9 @@ public:
         _rx, _rx_awdl, _rx_to_us, _rx_to_us ? _rx_to_us_retry * 100 / _rx_to_us : 0ull,
         s.tx_packets, s.tx_ok, s.tx_failed, _tx_refused, _hw.current_channel(),
         _hw.current_width_mhz(), _moves);
-    say("awdl: group_rx=%llu fcs_err=%llu tx_unicast=%llu tx_mcast=%llu stale=%llu win_hold=%llu "
+    say("awdl: group_rx=%llu fcs_err=%llu awdl_ch_rx=%llu tx_unicast=%llu tx_mcast=%llu stale=%llu win_hold=%llu "
         "mcast_hold=%llu hs_retry=%llu addba_declined=%llu awdl_fail=%llu wifi_fail=%llu",
-        _rx_group_data, s.rx_fcs_error, _tx_unicast, _tx_mcast, _tx_stale, _window_holds, _mcast_holds,
+        _rx_group_data, s.rx_fcs_error, _rx_on_awdl_ch, _tx_unicast, _tx_mcast, _tx_stale, _window_holds, _mcast_holds,
         _tx_handshake_retry, _addba_declined, _awdl_tx_failed, _wifi_tx_failed);
     if (_sta) {
       const RtlStation::Stats &st = _sta_dev->stats();
@@ -566,6 +578,7 @@ private:
     }
     if (!item.fcs_ok) return;
     ++_rx;
+    if (item.channel == channel) ++_rx_on_awdl_ch;
     if (len < 10) return;
     if (_own_set && len >= 16 && std::memcmp(f + 10, _own.data(), 6) == 0) return;
 
@@ -1090,7 +1103,7 @@ private:
     const size_t len = payload.size() - rt;
 
     if (is_awdl(f, len)) {
-      if (_timeshare && station_on_air()) {
+      if (_timeshare && station_on_air() && has_fresh_master_sync(Clock::now())) {
         _rewritten.assign(f, f + len);
         if (awdl_plan::rewrite_frame(_rewritten.data(), len, _away, _sta_dev->channel())) {
           std::vector<uint8_t> out(payload.begin(), payload.begin() + rt);
@@ -1208,9 +1221,13 @@ private:
     return _hw.is_8852b() && station_on_air() && _sta_dev->channel() != channel;
   }
 
+  bool has_fresh_master_sync(Clock::time_point now) const {
+    return _master_sync.sampled != Clock::time_point{} && now >= _master_sync.sampled &&
+           now - _master_sync.sampled < std::chrono::seconds(5);
+  }
+
   unsigned schedule_entry_at(Clock::time_point probe, uint64_t probe_us) const {
-    if (_master_sync.sampled != Clock::time_point{} && probe >= _master_sync.sampled &&
-        probe - _master_sync.sampled < std::chrono::seconds(5)) {
+    if (has_fresh_master_sync(probe)) {
       const auto period = _master_sync.eaw_period.count() > 0 ? _master_sync.eaw_period
                                                               : std::chrono::microseconds(64 * 1024);
       const auto elapsed = probe - _master_sync.sampled + (period - _master_sync.remaining);
@@ -1308,14 +1325,25 @@ private:
     _meter.note(t, _sta->rx_packets() + _sta->tx_packets(), _sta->rx_bytes() + _sta->tx_bytes());
     uint8_t away[16];
     if (!moving || !awdl_plan::plan_entries(true, station_channel, _sta_dev->width(), channel, true,
-                                            _meter.cls, away))
-      std::memcpy(away, kNoPeerAway, 16);
+                                            _meter.cls, away)) {
+      if (has_fresh_master_sync(Clock::now())) {
+        std::memcpy(away, kNoPeerAway, 16);
+      } else if (g_panel_open.load(std::memory_order_relaxed)) {
+        std::memcpy(away, kPanelScanAway[(t / 2000000ULL) % 2u], 16);
+      } else {
+        std::memcpy(away, kIdleScanAway[(t / 2000000ULL) % 3u], 16);
+      }
+    }
     if (std::memcmp(away, _away, 16) != 0) {
       std::memcpy(_away, away, 16);
       unsigned n = 0;
       for (uint8_t a : away) n += a;
-      say("timeshare: %u of 16 entries on the router's channel %u (%s)", n, station_channel,
-          moving ? "AirDrop moving data" : "AirDrop idle");
+      if (n != _away_router_count || moving != _away_moving) {
+        _away_router_count = static_cast<uint8_t>(n);
+        _away_moving = moving;
+        say("timeshare: %u of 16 entries on the router's channel %u (%s)", n, station_channel,
+            moving ? "AirDrop moving data" : "AirDrop idle");
+      }
     }
   }
 
@@ -1539,6 +1567,8 @@ private:
   awdl::PeerCountry _peer_country;
   awdl_plan::InfraMeter _meter;
   uint8_t _away[16] = {};
+  uint8_t _away_router_count = 0xFF;
+  bool _away_moving = false;
   bool _timeshare = false, _ps_asked = false;
   Clock::time_point _ps_at{}, _running_since{};
 
@@ -1568,7 +1598,7 @@ private:
   SessionReorder _rx_reorder;
 
   uint64_t _last_awdl_data_us = 0;
-  uint64_t _rx = 0, _rx_awdl = 0, _rx_group_data = 0, _rx_to_us = 0, _rx_to_us_retry = 0;
+  uint64_t _rx = 0, _rx_awdl = 0, _rx_group_data = 0, _rx_on_awdl_ch = 0, _rx_to_us = 0, _rx_to_us_retry = 0;
   uint64_t _tx = 0, _tx_refused = 0, _tx_stale = 0;
   uint64_t _tx_unicast = 0, _tx_mcast = 0, _window_holds = 0, _mcast_holds = 0;
   uint64_t _tx_handshake_retry = 0, _addba_declined = 0;
